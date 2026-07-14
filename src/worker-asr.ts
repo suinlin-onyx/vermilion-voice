@@ -50,12 +50,18 @@ async function init(config: import('./types').AsrInitConfig) {
 
   tokens = config.tokensJson;
   puncTokens = config.puncTokensJson;
+  const abMB = (ab: ArrayBuffer | null | undefined) => ab ? (ab.byteLength / 1048576).toFixed(0) + 'MB' : 'null';
+
+  post({ type: 'progress', phase: 'mem', pct: 0, log: `init-start asrBuf=${abMB(config.asrModelBuffer)} puncBuf=${abMB(config.puncModelBuffer)}` });
 
   // ASR: WASM
   post({ type: 'progress', phase: 'asr', pct: 0 });
   asrSession = await ort.InferenceSession.create(config.asrModelBuffer, {
     executionProviders: ['wasm'], graphOptimizationLevel: 'basic',
   });
+  post({ type: 'progress', phase: 'mem', pct: 0, log: `asr-created asrBuf=${abMB(config.asrModelBuffer)} puncBuf=${abMB(config.puncModelBuffer)}` });
+  (config as any).asrModelBuffer = null;  // ORT already copied into WASM — release JS buffer
+  post({ type: 'progress', phase: 'mem', pct: 0, log: `asr-released asrBuf=${abMB(config.asrModelBuffer)} puncBuf=${abMB(config.puncModelBuffer)}` });
   post({ type: 'progress', phase: 'asr', pct: 100 });
 
   // ASR fbank
@@ -66,6 +72,9 @@ async function init(config: import('./types').AsrInitConfig) {
   puncSession = await ort.InferenceSession.create(config.puncModelBuffer, {
     executionProviders: ['wasm'], graphOptimizationLevel: 'all',
   });
+  post({ type: 'progress', phase: 'mem', pct: 0, log: `punc-created puncBuf=${abMB(config.puncModelBuffer)}` });
+  (config as any).puncModelBuffer = null;  // ORT already copied into WASM — release JS buffer
+  post({ type: 'progress', phase: 'mem', pct: 0, log: `punc-released puncBuf=${abMB(config.puncModelBuffer)}` });
   post({ type: 'progress', phase: 'punc', pct: 100 });
 
   // Warmup: run a tiny silent segment to compile WASM graph
@@ -86,6 +95,7 @@ async function init(config: import('./types').AsrInitConfig) {
     }
   } catch { /* warmup failed — not critical */ }
   post({ type: 'progress', phase: 'warmup', pct: 100 });
+  post({ type: 'progress', phase: 'mem', pct: 0, log: `ready jsHeap=${((performance as any).memory?.usedJSHeapSize / 1048576).toFixed(0)}MB` });
 
   post({ type: 'ready' });
 }

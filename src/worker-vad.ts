@@ -98,6 +98,9 @@ async function init(config: import('./types').VadInitConfig) {
   vadSession = await ort.InferenceSession.create(config.vadModelBuffer, {
     executionProviders: ['wasm'], graphOptimizationLevel: 'all',
   });
+  post({ type: 'progress', phase: 'mem', pct: 0, log: `vad-created vadBuf=${config.vadModelBuffer?.byteLength||0}B` });
+  (config as any).vadModelBuffer = null;  // ORT already copied into WASM — release JS buffer
+  post({ type: 'progress', phase: 'mem', pct: 0, log: `vad-released vadBuf=${config.vadModelBuffer?.byteLength||0}B` });
   post({ type: 'progress', phase: 'vad', pct: 100 });
 
   const vadCmvn = loadCMVN(config.vadCmvnText);

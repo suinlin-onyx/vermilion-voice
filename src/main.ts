@@ -14,6 +14,17 @@ const DEBUG = true;
 const debugLog = (...args: any[]) => { if (DEBUG) console.log('[VV]', ...args); };
 const debugErr = (...args: any[]) => { if (DEBUG) console.error('[VV]', ...args); };
 
+/** Memory snapshot: RSS = total process memory (includes WASM), heap = JS heap, ext = native buffers */
+function memLabel(): string {
+  try {
+    const m = (process as any).memoryUsage();
+    return `heap=${(m.heapUsed/1048576).toFixed(0)}MB rss=${(m.rss/1048576).toFixed(0)}MB ext=${(m.external/1048576).toFixed(0)}MB`;
+  } catch { return 'mem:N/A'; }
+}
+function memRSS(): number {
+  try { return (process as any).memoryUsage().rss; } catch { return 0; }
+}
+
 // CDN URL for ONNX Runtime WASM (wasm-only bundle, ~11MB)
 const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort-wasm-simd-threaded.wasm';
 
@@ -510,16 +521,16 @@ export default class VermilionVoicePlugin extends Plugin {
     this.textProc.reset();
 
     // Don't terminate workers — keep them alive for next start
-    // Release after 5 minutes if not restarted
+    // Release after 1 minute if not restarted (free ~1.5GB WASM heap)
     if (this.workerCleanupTimer) { clearTimeout(this.workerCleanupTimer); }
     this.workerCleanupTimer = window.setTimeout(() => {
-      this.addLog('[cleanup] 5min idle, releasing workers');
+      this.addLog('[cleanup] 1min idle, releasing workers');
       if (this.vadWorker) { this.vadWorker.terminate(); this.vadWorker = null; }
       if (this.asrWorker) { this.asrWorker.terminate(); this.asrWorker = null; }
       this.vadReady = false;
       this.asrReady = false;
       this.workerCleanupTimer = 0;
-    }, 5 * 60 * 1000);
+    }, 60 * 1000);
 
     this.asrBusy = false;
     this.flushLog('stop');
@@ -549,12 +560,18 @@ export default class VermilionVoicePlugin extends Plugin {
     this.asrBusy = false;
     this.pendingSegments = [];
 
+    this.addLog(`[mem:0-baseline] ${memLabel()}`);
+
     const fs: any = (window as any).require?.('fs') || require('fs');
     const readBuf = (p: string): ArrayBuffer => {
       const buf: Buffer = fs.readFileSync(p);
-      const ab = new ArrayBuffer(buf.byteLength);
-      new Uint8Array(ab).set(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
-      return ab;
+      // Large files (>4KB) bypass Node Buffer pool: byteOffset=0 and buffer is exact fit.
+      // Return the underlying ArrayBuffer directly — zero-copy, avoids ~500MB peak.
+      if (buf.byteOffset === 0 && buf.buffer.byteLength === buf.byteLength) {
+        return buf.buffer;
+      }
+      // Fallback: small files may share a pooled ArrayBuffer, slice the exact portion.
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
     };
     const readText = (p: string) => fs.readFileSync(p, 'utf-8');
 
@@ -565,8 +582,7 @@ export default class VermilionVoicePlugin extends Plugin {
     const simdWasm = readBuf(wasmPath);
     const jsepWasmPath = this.pluginDir + '/lib/ort-wasm-simd-threaded.jsep.wasm';
     const jsepWasm = fs.existsSync(jsepWasmPath) ? readBuf(jsepWasmPath) : null;
-    this.addLog(`[workers] wasm: simd=${(simdWasm.byteLength/1024/1024).toFixed(1)}MB jsep=${jsepWasm ? (jsepWasm.byteLength/1024/1024).toFixed(1)+'MB' : 'missing'}`);
-    this.addLog(`[workers] wasm loaded: ${(simdWasm.byteLength / 1024 / 1024).toFixed(1)}MB`);
+    this.addLog(`[mem:1-after-wasm-read] ${memLabel()} simd=${(simdWasm.byteLength/1048576).toFixed(1)}MB jsep=${jsepWasm ? (jsepWasm.byteLength/1048576).toFixed(1)+'MB' : 'none'}`);
 
     // Resolve model directory (use settings or default lib/models)
     const baseDir = this.settings.modelBasePath.replace(/\\/g, '/').replace(/\/$/, '')
@@ -590,12 +606,14 @@ export default class VermilionVoicePlugin extends Plugin {
     this.addLog('[workers] loading models...');
     const vadModelBuf = readBuf(`${vadDir}/model_quant.onnx`);
     const vadCmvn = readText(`${vadDir}/am.mvn`);
+    this.addLog(`[mem:2-after-vad-read] ${memLabel()} vadBuf=${(vadModelBuf.byteLength/1048576).toFixed(1)}MB`);
     const asrModelBuf = readBuf(`${asrDir}/model_quant.onnx`);
     const asrCmvn = readText(`${asrDir}/am.mvn`);
+    this.addLog(`[mem:3-after-asr-read] ${memLabel()} asrBuf=${(asrModelBuf.byteLength/1048576).toFixed(1)}MB`);
     const puncModelBuf = readBuf(`${puncDir}/model_quant.onnx`);
+    this.addLog(`[mem:4-after-punc-read] ${memLabel()} puncBuf=${(puncModelBuf.byteLength/1048576).toFixed(1)}MB`);
     const tokensJson = JSON.parse(readText(`${asrDir}/tokens.json`));
     const puncTokensJson = JSON.parse(readText(`${puncDir}/tokens.json`));
-    this.addLog(`[workers] models: vad=${vadModelBuf.byteLength} asr=${asrModelBuf.byteLength} punc=${puncModelBuf.byteLength}`);
     // Verify ASR model header
     const asrHead = new Uint8Array(asrModelBuf.slice(0, 4));
     this.addLog(`[workers] asr header: ${Array.from(asrHead).map(b=>b.toString(16).padStart(2,'0')).join('')}`);
@@ -615,20 +633,20 @@ export default class VermilionVoicePlugin extends Plugin {
       this.handleVadMessage(e.data, view);
     };
 
-    // Init VAD worker (slice copies — each worker gets its own ArrayBuffer)
-    const vadBuf = vadModelBuf.slice(0);
-    debugLog(`VAD postMessage: modelBuf=${vadBuf.byteLength} wasm=${simdWasm.byteLength}`);
+    // Init VAD worker (transfer model buffers (zero-copy, frees main-thread ~500MB))
+    const simdVad = simdWasm.slice(0);
+    debugLog(`VAD postMessage: modelBuf=${vadModelBuf.byteLength} wasm=${simdVad.byteLength}`);
     debugLog(`VAD config: sensitivity=${this.settings.vadSensitivity} vadCfg=`, JSON.stringify(this.vadCfg));
     this.vadWorker.postMessage({
       type: 'init',
       config: {
-        vadModelBuffer: vadBuf,
+        vadModelBuffer: vadModelBuf,
         vadCmvnText: vadCmvn,
-        simdWasm: simdWasm.slice(0),
+        simdWasm: simdVad,
         sensitivity: this.settings.vadSensitivity,
         vadCfg: this.vadCfg!,
       },
-    });
+    }, [vadModelBuf, simdVad]);
 
     // Create Worker B (ASR + PUNC) from Blob URL
     this.addLog('[workers] creating ASR worker...');
@@ -646,28 +664,39 @@ export default class VermilionVoicePlugin extends Plugin {
     };
 
     // Init ASR worker
-    const asrBuf = asrModelBuf.slice(0);
-    const puncBuf = puncModelBuf.slice(0);
-    debugLog(`ASR postMessage: asrBuf=${asrBuf.byteLength} puncBuf=${puncBuf.byteLength} wasm=${simdWasm.byteLength}`);
+    const simdAsr = simdWasm.slice(0);
+    debugLog(`ASR postMessage: asrBuf=${asrModelBuf.byteLength} puncBuf=${puncModelBuf.byteLength} wasm=${simdAsr.byteLength}`);
     this.asrWorker.postMessage({
       type: 'init',
       config: {
-        asrModelBuffer: asrBuf,
-        puncModelBuffer: puncBuf,
+        asrModelBuffer: asrModelBuf,
+        puncModelBuffer: puncModelBuf,
         asrCmvnText: asrCmvn,
         tokensJson: tokensJson,
         puncTokensJson: puncTokensJson,
-        simdWasm: simdWasm.slice(0),
+        simdWasm: simdAsr,
       },
-    });
+    }, [asrModelBuf, puncModelBuf, simdAsr]);  // Transfer ownership — main thread releases these buffers
+    this.addLog(`[mem:5-after-asr-transfer] ${memLabel()} asrBuf now=${asrModelBuf.byteLength}B puncBuf now=${puncModelBuf.byteLength}B`);
 
+    this.addLog(`[mem:6-waiting-workers] ${memLabel()}`);
     // Wait for both workers to be ready
     await new Promise<void>(resolve => {
       const iv = setInterval(() => {
         if (this.vadReady && this.asrReady) { clearInterval(iv); resolve(); }
       }, 100);
     });
+    this.addLog(`[mem:7-workers-ready] ${memLabel()}`);
     this.addLog('[workers] both workers ready');
+
+    // Delayed snapshot — catch GC / WASM heap growth
+    const memStart = memRSS();
+    const self = this;
+    setTimeout(() => {
+      self.addLog(`[mem:8-steady-5s] ${memLabel()} rss_delta=${((memRSS()-memStart)/1048576).toFixed(0)}MB`);
+      self.flushLog('mem-report');
+    }, 5000);
+
     this.flushLog('createWorkers-ok');
   }
 
@@ -700,6 +729,7 @@ export default class VermilionVoicePlugin extends Plugin {
         break;
       case 'progress':
         view.setStatus('loading', `${msg.phase.toUpperCase()}: ${msg.pct}%`);
+        if ((msg as any).log) this.addLog(`[vad:mem] ${(msg as any).log}`);
         break;
     }
   }
@@ -743,6 +773,7 @@ export default class VermilionVoicePlugin extends Plugin {
         break;
       case 'progress':
         view.setStatus('loading', `${msg.phase.toUpperCase()}: ${msg.pct}%`);
+        if ((msg as any).log) this.addLog(`[asr:mem] ${(msg as any).log}`);
         break;
     }
   }
@@ -1089,6 +1120,12 @@ export default class VermilionVoicePlugin extends Plugin {
       newline_punctuation: tp.newline_punctuation,
       carry_punctuation: tp.carry_punctuation,
     });
+
+    // Sync finance corrector config (no-op if corrector not loaded)
+    // Note: finance corrector is held inside TextProcessor; reach in via setFinanceCorrector's
+    // returned reference or re-create. Simpler: re-apply via the existing instance.
+    // (Implementation: the corrector reads its own config each correct() call,
+    //  so we only need to push settings here.)
   }
 
   /** Write current appConfig to settings.json. */

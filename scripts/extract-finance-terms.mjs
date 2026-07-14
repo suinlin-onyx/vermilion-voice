@@ -27,6 +27,8 @@ const INVESTMENT_DIRS = [
   '00.raw/01.投资研究/政策信息',
   '01.wiki/概念',
   '01.wiki/主题',
+  // Historical voice transcripts (24 corrected + 29 raw ASR)
+  '03.语音转写',
 ];
 
 // ---------- 种子词典（人工标注的高频核心术语）----------
@@ -186,6 +188,15 @@ function extractTextFromMd(content) {
   content = content.replace(/https?:\/\/\S+/g, '');
   // 移除 Markdown 标记
   content = content.replace(/[#>*_~`]/g, '');
+  // 规范化：连续重复字符降为 1 个（处理 ASR 重复输出 "七七七七" → "七"）
+  // 例外：保留笑声/拟声词 (哈哈、嘻嘻、咚咚)
+  const LEGITIMATE_REPEATS = '哈呵嘿嘻咚啪哗嗖砰嘀嗡';
+  content = content.replace(/([一-鿿])\1{2,}/g, (m, ch) => {
+    if (LEGITIMATE_REPEATS.includes(ch)) {
+      return ch.repeat(2); // 笑声/拟声词保留 2 个
+    }
+    return ch; // ASR 重复降为 1 个
+  });
   return content;
 }
 
@@ -193,6 +204,8 @@ function extractNgrams(text, minLen = 2, maxLen = 8) {
   const ngrams = new Map();
   const chineseSeqs = text.match(/[一-鿿]+/g) || [];
   for (const seq of chineseSeqs) {
+    // 过滤长度过短或过长的中文段（可能是 ASR 碎片）
+    if (seq.length < 2) continue;
     for (let n = minLen; n <= Math.min(maxLen, seq.length); n++) {
       for (let i = 0; i <= seq.length - n; i++) {
         const gram = seq.slice(i, i + n);

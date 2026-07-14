@@ -4,6 +4,7 @@ import { VermilionVoiceView, VIEW_TYPE } from './view';
 import type { VermilionVoiceSettings, AppConfig, VadConfig } from './types';
 import type { VadToMain, AsrToMain } from './types';
 import { TextProcessor } from './text-processor';
+import { FinanceCorrector, FinanceTermsData } from './finance-corrector';
 import { FlacEncoder } from './flac-encoder';
 import { AudioCaptureManager } from './audio-capture';
 import { t, setLanguage } from './i18n';
@@ -243,6 +244,10 @@ const DEFAULT_SETTINGS: VermilionVoiceSettings = {
   maxLineChars: 90,
   maxSpeechDuration: 4.0,
 
+  // Finance corrector (loaded from assets/finance-terms.json)
+  financeCorrectorEnabled: true,
+  financeMinWeight: 0.7,
+
 };
 
 export default class VermilionVoicePlugin extends Plugin {
@@ -309,6 +314,9 @@ export default class VermilionVoicePlugin extends Plugin {
     setLanguage(this.settings.language);
     this.loadAppConfig();
 
+    // Load finance corrector dictionary (fail-soft: if missing, corrector stays null)
+    await this.loadFinanceCorrector();
+
     this.registerView(VIEW_TYPE, (leaf) => {
       const view = new VermilionVoiceView(leaf);
       view.onStart = () => this.startRecognition(view);
@@ -324,6 +332,30 @@ export default class VermilionVoicePlugin extends Plugin {
       name: 'Open voice recognition panel',
       callback: () => this.toggleView(),
     });
+  }
+
+  /** Load finance-terms.json and inject FinanceCorrector into TextProcessor. */
+  private async loadFinanceCorrector() {
+    try {
+      const fs: any = (globalThis as any).require?.('fs') || require('fs');
+      const path: any = (globalThis as any).require?.('path') || require('path');
+      const termsPath = path.join(this.pluginDir, 'finance-terms.json');
+      if (!fs.existsSync(termsPath)) {
+        this.addLog('[finance] finance-terms.json not found, corrector disabled');
+        return;
+      }
+      const raw = fs.readFileSync(termsPath, 'utf-8');
+      const data: FinanceTermsData = JSON.parse(raw);
+      const corrector = new FinanceCorrector(data, {
+        enabled: this.settings.financeCorrectorEnabled,
+        minWeight: this.settings.financeMinWeight,
+      });
+      this.textProc.setFinanceCorrector(corrector);
+      const stats = corrector.getStats();
+      this.addLog(`[finance] corrector loaded: ${stats.canonicalCount} canonical, ${stats.activePhoneticKeys} active phonetic keys, ${stats.abbrCount} abbreviations`);
+    } catch (e: any) {
+      this.addLog(`[finance] failed to load corrector: ${e.message}`);
+    }
   }
 
   onunload() {

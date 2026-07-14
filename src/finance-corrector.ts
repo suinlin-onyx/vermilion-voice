@@ -1,0 +1,249 @@
+// src/finance-corrector.ts
+// 金融领域文本纠错器
+//
+// 在 ASR + PUNC 输出之后、显示之前运行：
+//   1. 数字归一化（"百分之五点二" → "5.2%"）
+//   2. 缩写还原（"Q E" → "QE"）
+//   3. 同音字替换（"钱流性" → "流动性"）
+//
+// 数据来源：assets/finance-terms.json（由 scripts/extract-finance-terms.mjs 生成）
+//
+// 设计原则：
+// - 纯 JS，零依赖，零模型，可在 Main Thread 毫秒级执行
+// - 同音字替换按 wrong 长度降序，避免短串吃掉长串
+// - 可热更新词典（修改 JSON 后无需重启模型）
+
+export interface FinanceTermsData {
+  version: string;
+  generatedAt: string;
+  source?: { vault: string; filesScanned: number; ngramsScanned: number };
+  canonical: string[];
+  phoneticMap: Record<string, { canonical: string; weight: number }>;
+  abbreviations: string[];
+  numberRules: Record<string, string>;
+  stats?: {
+    canonicalCount: number;
+    phoneticMapCount: number;
+    abbrCount: number;
+  };
+}
+
+export interface FinanceCorrectorConfig {
+  enabled: boolean;
+  minWeight: number;            // 同音字替换最低置信度（0-1）
+  maxReplacementLen: number;    // 单条替换最长长度（避免误命中长串）
+  enableAbbrevRestore: boolean; // 是否还原英文缩写
+  enableHomophoneReplace: boolean; // 是否做同音字替换
+  enableNumberNormalize: boolean;  // 是否做数字归一化
+}
+
+const DEFAULT_CONFIG: FinanceCorrectorConfig = {
+  enabled: true,
+  minWeight: 0.5,
+  maxReplacementLen: 12,
+  enableAbbrevRestore: true,
+  enableHomophoneReplace: true,
+  enableNumberNormalize: true,
+};
+
+export class FinanceCorrector {
+  private phoneticMap: Map<string, { canonical: string; weight: number }>;
+  private canonicalSet: Set<string>;
+  private abbreviations: Set<string>;
+  private numberRules: Map<string, string>;
+  private config: FinanceCorrectorConfig;
+  private sortedWrongKeys: string[];  // 按长度降序的 wrong 列表
+
+  constructor(data: FinanceTermsData, config: Partial<FinanceCorrectorConfig> = {}) {
+    this.config = { ...DEFAULT_CONFIG, ...config };
+    this.phoneticMap = new Map(Object.entries(data.phoneticMap));
+    this.canonicalSet = new Set(data.canonical);
+    this.abbreviations = new Set(data.abbreviations);
+    this.numberRules = new Map(Object.entries(data.numberRules));
+    this.sortedWrongKeys = this.buildSortedKeys();
+  }
+
+  /** 切换 enabled 时重建排序键缓存 */
+  updateConfig(config: Partial<FinanceCorrectorConfig>) {
+    const wasEnabled = this.config.enabled;
+    this.config = { ...this.config, ...config };
+    if (this.config.enabled !== wasEnabled || config.minWeight !== undefined) {
+      this.sortedWrongKeys = this.buildSortedKeys();
+    }
+  }
+
+  isEnabled(): boolean {
+    return this.config.enabled;
+  }
+
+  private buildSortedKeys(): string[] {
+    return Array.from(this.phoneticMap.keys())
+      .filter(k => this.phoneticMap.get(k)!.weight >= this.config.minWeight)
+      .filter(k => k.length <= this.config.maxReplacementLen)
+      .sort((a, b) => b.length - a.length);
+  }
+
+  // ---- 公共方法 ----
+
+  /**
+   * 对 ASR 输出文本做金融领域纠错
+   * 处理顺序：
+   *   1. 数字归一化（先做，避免数字影响后续匹配）
+   *   2. 缩写还原（再还原被拆开的英文缩写）
+   *   3. 同音字替换（最后做，命中率最高）
+   */
+  correct(text: string): string {
+    if (!this.config.enabled || !text) return text;
+    let result = text;
+
+    if (this.config.enableNumberNormalize) {
+      result = this.normalizeNumbers(result);
+    }
+
+    if (this.config.enableAbbrevRestore) {
+      result = this.restoreAbbreviations(result);
+    }
+
+    if (this.config.enableHomophoneReplace) {
+      result = this.replaceHomophones(result);
+    }
+
+    return result;
+  }
+
+  /** 统计本次纠错命中了多少条同音字规则（用于监控/调试） */
+  countHomophoneHits(text: string): number {
+    let count = 0;
+    for (const wrong of this.sortedWrongKeys) {
+      if (text.indexOf(wrong) >= 0) count++;
+    }
+    return count;
+  }
+
+  /** 获取词典统计信息 */
+  getStats() {
+    return {
+      canonicalCount: this.canonicalSet.size,
+      phoneticMapCount: this.phoneticMap.size,
+      activePhoneticKeys: this.sortedWrongKeys.length,
+      abbrCount: this.abbreviations.size,
+    };
+  }
+
+  // ---- 私有：缩写还原 ----
+
+  /**
+   * 把 ASR 分开识别的英文缩写还原
+   * 例：'美联储宣布 Q E 量化宽松' → '美联储宣布 QE 量化宽松'
+   * 例：'M L F 利率' → 'MLF 利率'
+   * 例：'P P I 数据' → 'PPI 数据'
+   */
+  private restoreAbbreviations(text: string): string {
+    let result = text;
+    // 双字母缩写：'Q E' → 'QE'
+    result = result.replace(/\b([A-Z])\s+([A-Z])\b/g, '$1$2');
+    // 三字母缩写（迭代）：'M L F' → 'MLF' → 'M LF'（不动）；'M L F' → 'ML' + 'F' → 'MLF'
+    let prev: string;
+    let iter = 0;
+    do {
+      prev = result;
+      result = result.replace(/\b([A-Z]{2})\s+([A-Z])\b/g, '$1$2');
+      iter++;
+    } while (result !== prev && iter < 5);
+    return result;
+  }
+
+  // ---- 私有：同音字替换 ----
+
+  private replaceHomophones(text: string): string {
+    let result = text;
+    // 按 wrong 长度降序排序已预计算，避免每次重建
+    for (const wrong of this.sortedWrongKeys) {
+      // 长度检查：wrong 的字数 + 周围不应是非中文（避免误命中英文中的子串）
+      // 例：wrong="市值" 不应匹配 "market cap" 中的 "市值"
+      // 简化：用 Unicode 边界 + 中文上下文约束
+      if (this.isSafeToReplace(result, wrong)) {
+        result = result.split(wrong).join(this.phoneticMap.get(wrong)!.canonical);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * 检查 wrong 周围是否都是中文字符（避免误命中英文/数字子串）
+   * 简化策略：要求 wrong 前后紧邻字符为中文或标点
+   */
+  private isSafeToReplace(text: string, wrong: string): boolean {
+    let fromIdx = 0;
+    while (true) {
+      const idx = text.indexOf(wrong, fromIdx);
+      if (idx < 0) return false; // 没找到，本次不替换
+
+      const prevCh = idx > 0 ? text[idx - 1] : '';
+      const nextCh = idx + wrong.length < text.length ? text[idx + wrong.length] : '';
+      const isChineseOrBoundary =
+        prevCh === '' || /[\s，。！？、；：（）【】《》""''…—]/.test(prevCh) || /[一-鿿]/.test(prevCh);
+      const isChineseOrBoundaryNext =
+        nextCh === '' || /[\s，。！？、；：（）【】《》""''…—]/.test(nextCh) || /[一-鿿]/.test(nextCh);
+
+      if (isChineseOrBoundary && isChineseOrBoundaryNext) {
+        return true;
+      }
+      fromIdx = idx + 1;
+    }
+  }
+
+  // ---- 私有：数字归一化 ----
+
+  /**
+   * 把口语化数字转换为标准格式
+   * 例：'百分之五点二' → '5.2%'
+   * 注：完整中文数字转换超出本文范围，仅处理"X点Y"和"百分之X"
+   */
+  private normalizeNumbers(text: string): string {
+    let result = text;
+
+    // "百分之X点Y" → "X.Y%"
+    result = result.replace(/百分之([零一二三四五六七八九十]+)点([零一二三四五六七八九]+)/g, (_, intPart, decPart) => {
+      const intNum = this.chineseToArabicSimple(intPart);
+      const decNum = decPart.split('').map(c => this.chineseDigitToNum(c)).join('');
+      return `${intNum}.${decNum}%`;
+    });
+
+    // "百分之X" → "X%"
+    result = result.replace(/百分之([零一二三四五六七八九十百千万]+)/g, (_, num) => {
+      const n = this.chineseToArabicSimple(num);
+      if (n !== num) return `${n}%`;
+      return _;
+    });
+
+    return result;
+  }
+
+  private chineseDigitToNum(c: string): string {
+    const map: Record<string, string> = {
+      '零': '0', '一': '1', '二': '2', '三': '3', '四': '4',
+      '五': '5', '六': '6', '七': '7', '八': '8', '九': '9',
+    };
+    return map[c] ?? '';
+  }
+
+  /** 简化版中文数字转换（仅支持 X / 十几 / 二十几 / X百 / X千 / X万） */
+  private chineseToArabicSimple(s: string): string {
+    if (/^[零一二三四五六七八九]$/.test(s)) {
+      return this.chineseDigitToNum(s);
+    }
+    if (/^十[零一二三四五六七八九]?$/.test(s)) {
+      const rest = s.slice(1);
+      if (rest === '') return '10';
+      return '1' + this.chineseDigitToNum(rest);
+    }
+    if (/^二?十[零一二三四五六七八九]$/.test(s)) {
+      const tens = s[0] === '二' ? '2' : (s[0] === '十' ? '1' : this.chineseDigitToNum(s[0]));
+      const ones = this.chineseDigitToNum(s[2]);
+      return tens + ones;
+    }
+    // 更复杂（百千万）超出范围，原样返回
+    return s;
+  }
+}

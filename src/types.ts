@@ -37,6 +37,10 @@ export interface VermilionVoiceSettings {
   maxLineChars: number;     // 单行字数上限
   maxSpeechDuration: number; // 最长语音分段(秒)
 
+  // Finance corrector
+  financeCorrectorEnabled: boolean;  // 是否启用金融领域纠错
+  financeMinWeight: number;           // 同音字替换最低置信度 (0-1)
+
   // Advanced
 
 }

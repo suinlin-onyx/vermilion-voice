@@ -12,6 +12,8 @@
 // - Short noise filtering
 // - tick_force() timer support
 
+import { FinanceCorrector } from './finance-corrector';
+
 interface TickResult {
   text: string;
   status: 'newline' | 'continuous';
@@ -36,6 +38,7 @@ export class TextProcessor {
   private recentOutputs: Array<{ text: string; time: number }> = [];
   private header = '';
   private carryBuffer = '';
+  private financeCorrector: FinanceCorrector | null = null;
 
   // Config (overridable via constructor)
   private maxLineChars = 90;
@@ -46,6 +49,11 @@ export class TextProcessor {
 
   constructor(cfg?: { silence_threshold?: number; max_line_chars?: number; dedup_window?: number; newline_punctuation?: string; carry_punctuation?: string }) {
     if (cfg) this.applyConfig(cfg);
+  }
+
+  /** Inject finance corrector (called from main.ts after loading finance-terms.json). */
+  setFinanceCorrector(corrector: FinanceCorrector | null) {
+    this.financeCorrector = corrector;
   }
 
   /** Update config without recreating — preserves all runtime state. */
@@ -253,6 +261,10 @@ export class TextProcessor {
     text = this.fixNumberFormat(text);
     // Collapse repeated characters: "皮皮皮" → "皮皮"
     text = this.collapseRepeats(text);
+    // Finance domain correction (homophone + abbreviation + number)
+    if (this.financeCorrector) {
+      text = this.financeCorrector.correct(text);
+    }
     return text.trim();
   }
 

@@ -52,7 +52,7 @@ await esbuild.build({
 
 // Copy static files from assets/ to plugin/
 const ASSETS_DIR = join(__dirname, 'assets');
-for (const f of ['manifest.json', 'styles.css', 'models.json', 'settings.json', 'mic_worklet.js']) {
+for (const f of ['manifest.json', 'styles.css', 'models.json', 'settings.json', 'mic_worklet.js', 'finance-terms.json']) {
   const src = join(ASSETS_DIR, f);
   if (existsSync(src)) {
     copyFileSync(src, join(OUT_DIR, f));
@@ -92,7 +92,7 @@ if (prod) {
 
 // Auto-deploy to Obsidian plugins directory
 if (existsSync(DEPLOY_DIR)) {
-  for (const f of ['main.js', 'worker-vad.js', 'worker-asr.js', 'mic_worklet.js', 'models.json', 'settings.json', 'styles.css', 'manifest.json', 'flac.js']) {
+  for (const f of ['main.js', 'worker-vad.js', 'worker-asr.js', 'mic_worklet.js', 'models.json', 'settings.json', 'styles.css', 'manifest.json', 'flac.js', 'finance-terms.json']) {
     const src = join(OUT_DIR, f);
     if (existsSync(src)) {
       copyFileSync(src, join(DEPLOY_DIR, f));

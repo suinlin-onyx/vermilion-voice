@@ -309,10 +309,12 @@ function main() {
   const phoneticMap = {};
 
   // 4a. 已知错误（高置信度）
+  // 自动把 right 加入 canonical（即使它只是更大词的子串，例如 right='流动性'
+  // 但 canonical 只有 '流动性陷阱'/'流动性溢价'/...）。这样 unknown wrong
+  // 也能指向正确的标准词形。
   for (const { wrong, right, weight } of KNOWN_PHONETIC_ERRORS) {
-    if (canonical.has(right)) {
-      phoneticMap[wrong] = { canonical: right, weight };
-    }
+    canonical.add(right);
+    phoneticMap[wrong] = { canonical: right, weight };
   }
 
   // 4b. 自动生成

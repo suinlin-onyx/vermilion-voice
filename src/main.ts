@@ -4,7 +4,7 @@ import { VermilionVoiceView, VIEW_TYPE } from './view';
 import type { VermilionVoiceSettings, AppConfig, VadConfig } from './types';
 import type { VadToMain, AsrToMain } from './types';
 import { TextProcessor } from './text-processor';
-import { FinanceCorrector, FinanceTermsData } from './finance-corrector';
+import { FinanceCorrector, FinanceTermsData, CorrectionRecord } from './finance-corrector';
 import { FlacEncoder } from './flac-encoder';
 import { AudioCaptureManager } from './audio-capture';
 import { t, setLanguage } from './i18n';
@@ -259,6 +259,16 @@ const DEFAULT_SETTINGS: VermilionVoiceSettings = {
   financeCorrectorEnabled: true,
   financeMinWeight: 0.7,
 
+  // Correction audit log (Feature 1)
+  correctionLogEnabled: true,
+  correctionLogPath: '04.录音文件/corrections.jsonl',
+  correctionLogMaxBytes: 5 * 1024 * 1024,  // 5 MB
+
+  // Auto-stop on silence (Feature 2)
+  autoStopEnabled: true,
+  autoStopSilenceMs: 60 * 1000,  // 1 minute
+  autoStopBeepEnabled: true,
+
 };
 
 export default class VermilionVoicePlugin extends Plugin {
@@ -289,6 +299,10 @@ export default class VermilionVoicePlugin extends Plugin {
   private puncTimer: number = 0;
   private puncPending: { text: string; startMs: number; endMs: number; view: VermilionVoiceView } | null = null;
   private puncFromCarry: boolean = false;
+
+  // Silence watchdog (Feature 2): auto-stop when no recognition activity for N ms.
+  private silenceWatchdog: number = 0;
+  private lastActivityTime: number = 0;
 
   private addLog(msg: string) {
     const ts = Date.now();
@@ -362,6 +376,10 @@ export default class VermilionVoicePlugin extends Plugin {
         minWeight: this.settings.financeMinWeight,
       });
       this.textProc.setFinanceCorrector(corrector);
+      this.textProc.setCorrectionLogger((entry) => {
+        // Fire-and-forget; writer handles its own errors.
+        this.appendCorrectionLog(entry);
+      });
       const stats = corrector.getStats();
       this.addLog(`[finance] corrector loaded: ${stats.canonicalCount} canonical, ${stats.activePhoneticKeys} active phonetic keys, ${stats.abbrCount} abbreviations`);
     } catch (e: any) {
@@ -390,6 +408,90 @@ export default class VermilionVoicePlugin extends Plugin {
     if (!leaf) return;
     await leaf.setViewState({ type: VIEW_TYPE, active: true });
     this.app.workspace.revealLeaf(leaf);
+  }
+
+  // ---- Feature 1: correction audit log (JSONL writer) ----
+
+  /** Persist a single correction entry to vault-relative JSONL, rotating on size threshold. */
+  private async appendCorrectionLog(entry: { ts: number; original: string; corrected: string; changes: CorrectionRecord[] }) {
+    if (!this.settings.correctionLogEnabled) return;
+    try {
+      const fs: any = (globalThis as any).require?.('fs') || require('fs');
+      const path: any = (globalThis as any).require?.('path') || require('path');
+      const vaultRoot = (this.app.vault.adapter as any).basePath as string;
+      const relPath = (this.settings.correctionLogPath || '').trim();
+      if (!relPath) return;
+      const absPath = path.join(vaultRoot, relPath);
+      // Ensure folder exists
+      try { fs.mkdirSync(path.dirname(absPath), { recursive: true }); } catch {}
+
+      // Rotate when existing file exceeds threshold
+      const maxBytes = Math.max(1024, this.settings.correctionLogMaxBytes || (5 * 1024 * 1024));
+      if (fs.existsSync(absPath)) {
+        const sz = fs.statSync(absPath).size;
+        if (sz >= maxBytes) {
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+          const ext = path.extname(absPath) || '.jsonl';
+          const base = absPath.slice(0, absPath.length - ext.length);
+          const archivePath = `${base}-${stamp}${ext}`;
+          fs.renameSync(absPath, archivePath);
+          this.addLog(`[correction-log] rotated → ${archivePath}`);
+        }
+      }
+
+      fs.appendFileSync(absPath, JSON.stringify(entry) + '\n', 'utf-8');
+    } catch (e: any) {
+      this.addLog(`[correction-log] write failed: ${e.message}`);
+    }
+  }
+
+  // ---- Feature 2: silence watchdog + auto-stop beep ----
+
+  /** Reset inactivity timer; called on VAD segment / ASR result / startRecognition. */
+  private bumpActivity() {
+    this.lastActivityTime = Date.now();
+  }
+
+  /** Begin periodic check; auto-stop if no activity for autoStopSilenceMs. */
+  private startSilenceWatchdog() {
+    this.stopSilenceWatchdog();
+    this.lastActivityTime = Date.now();
+    this.silenceWatchdog = window.setInterval(() => {
+      if (!this.settings.autoStopEnabled || this.settings.autoStopSilenceMs <= 0) return;
+      const idle = Date.now() - this.lastActivityTime;
+      if (idle >= this.settings.autoStopSilenceMs) {
+        this.addLog(`[auto-stop] idle ${(idle/1000).toFixed(0)}s ≥ ${(this.settings.autoStopSilenceMs/1000).toFixed(0)}s, stopping`);
+        if (this.settings.autoStopBeepEnabled) this.playAutoStopBeep();
+        this.stopRecognition();
+      }
+    }, 10 * 1000);
+  }
+
+  private stopSilenceWatchdog() {
+    if (this.silenceWatchdog) { clearInterval(this.silenceWatchdog); this.silenceWatchdog = 0; }
+  }
+
+  /** Synthesize a brief 880 Hz sine beep (250 ms, gain envelope). */
+  private playAutoStopBeep() {
+    try {
+      const Ctx = (window.AudioContext || (window as any).webkitAudioContext) as typeof AudioContext;
+      const ctx: AudioContext = this.audioCtx || new Ctx();
+      // Some browsers suspend a freshly-created context; resume briefly.
+      if (ctx.state === 'suspended') { try { ctx.resume(); } catch {} }
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 880;
+      const t = ctx.currentTime;
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(0.3, t + 0.02);
+      gain.gain.linearRampToValueAtTime(0, t + 0.25);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.26);
+    } catch (e: any) {
+      this.addLog(`[auto-stop] beep failed: ${e.message}`);
+    }
   }
 
   // ---- Recognition lifecycle ----
@@ -457,6 +559,8 @@ export default class VermilionVoicePlugin extends Plugin {
       this.addLog('[step] starting mic...');
       await this.startMic(view);
       this.addLog('[step] startMic done');
+      // Start silence watchdog (auto-stop after inactivity)
+      this.startSilenceWatchdog();
       this.flushLog('startRecognition-ok');
     } catch (e: any) {
       this.addLog(`ERROR: ${e.message}\n${e.stack}`);
@@ -471,6 +575,8 @@ export default class VermilionVoicePlugin extends Plugin {
     this.addLog('STOP requested');
     // Stop tick timer
     if (this.tickTimer) { clearInterval(this.tickTimer); this.tickTimer = 0; }
+    // Stop silence watchdog (auto-stop)
+    this.stopSilenceWatchdog();
     // Flush text processor (sets needsSessionNewline for next session)
     const parts = this.textProc.flush(Date.now());
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE);
@@ -720,6 +826,7 @@ export default class VermilionVoicePlugin extends Plugin {
         break;
       case 'segment':
         this.addLog(`VAD segment ${(msg.startMs/1000).toFixed(1)}s-${(msg.endMs/1000).toFixed(1)}s`);
+        this.bumpActivity();
         this.dispatchSegment(msg.audio, msg.startMs, msg.endMs, msg.reason);
         break;
       case 'error':
@@ -752,11 +859,13 @@ export default class VermilionVoicePlugin extends Plugin {
         break;
       case 'result': {
         this.addLog(`ASR result: "${msg.text.slice(0, 40)}..." reason=${msg.reason || 'silence'}`);
+        this.bumpActivity();
         this.handleAsrResult(msg.text, msg.startMs, msg.endMs, msg.reason, view, msg.perf);
         break;
       }
       case 'punc_result': {
         this.addLog(`ASR punc_result: "${msg.text.slice(0, 40)}..."`);
+        this.bumpActivity();
         if (this.puncTimer) { clearTimeout(this.puncTimer); this.puncTimer = 0; }
         this.puncPending = null;
         const fromCarry = this.puncFromCarry;
@@ -1364,6 +1473,83 @@ class VermilionVoiceSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
           this.plugin.syncUiToAppConfig();
           this.plugin.saveAppConfig();
+        });
+      });
+
+    // Auto-stop on silence (Feature 2)
+    new Setting(containerEl)
+      .setName(t('settings.autoStop'))
+      .setDesc(t('settings.autoStop.desc'))
+      .addToggle(toggle => {
+        toggle.setValue(s.autoStopEnabled);
+        toggle.onChange(async (v) => {
+          this.plugin.settings.autoStopEnabled = v;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.autoStop.timeout'))
+      .setDesc(t('settings.autoStop.timeout.desc'))
+      .addDropdown(d => {
+        d.addOption('0', t('settings.autoStop.timeout.disabled'));
+        d.addOption('30000', t('settings.autoStop.timeout.30s'));
+        d.addOption('60000', t('settings.autoStop.timeout.1min'));
+        d.addOption('120000', t('settings.autoStop.timeout.2min'));
+        d.addOption('300000', t('settings.autoStop.timeout.5min'));
+        d.setValue(String(s.autoStopSilenceMs));
+        d.onChange(async (v) => {
+          this.plugin.settings.autoStopSilenceMs = Number(v);
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.autoStop.beep'))
+      .setDesc(t('settings.autoStop.beep.desc'))
+      .addToggle(toggle => {
+        toggle.setValue(s.autoStopBeepEnabled);
+        toggle.onChange(async (v) => {
+          this.plugin.settings.autoStopBeepEnabled = v;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    // Correction audit log (Feature 1)
+    new Setting(containerEl)
+      .setName(t('settings.correctionLog'))
+      .setDesc(t('settings.correctionLog.desc'))
+      .addToggle(toggle => {
+        toggle.setValue(s.correctionLogEnabled);
+        toggle.onChange(async (v) => {
+          this.plugin.settings.correctionLogEnabled = v;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.correctionLog.path'))
+      .setDesc(t('settings.correctionLog.path.desc'))
+      .addText(text => {
+        text.setPlaceholder('04.录音文件/corrections.jsonl');
+        text.setValue(s.correctionLogPath);
+        text.onChange(async (v) => {
+          this.plugin.settings.correctionLogPath = v;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.correctionLog.maxBytes'))
+      .addText(text => {
+        text.setPlaceholder(String(5 * 1024 * 1024));
+        text.setValue(String(s.correctionLogMaxBytes));
+        text.onChange(async (v) => {
+          const n = parseInt(v, 10);
+          if (!isNaN(n) && n > 0) {
+            this.plugin.settings.correctionLogMaxBytes = n;
+            await this.plugin.saveSettings();
+          }
         });
       });
 

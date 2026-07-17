@@ -28,6 +28,17 @@ export interface FinanceTermsData {
   };
 }
 
+export interface CorrectionRecord {
+  type: 'homophone' | 'abbrev' | 'number';
+  from: string;
+  to: string;
+}
+
+export interface CorrectionResult {
+  text: string;
+  changes: CorrectionRecord[];
+}
+
 export interface FinanceCorrectorConfig {
   enabled: boolean;
   minWeight: number;            // 同音字替换最低置信度（0-1）
@@ -93,22 +104,47 @@ export class FinanceCorrector {
    *   3. 同音字替换（最后做，命中率最高）
    */
   correct(text: string): string {
-    if (!this.config.enabled || !text) return text;
+    return this.correctDetailed(text).text;
+  }
+
+  /**
+   * 与 correct() 相同，但额外返回本次替换明细（用于审计 / 日志）。
+   * 每条 CorrectionRecord 表示一处替换；同音字按 wrong→canonical 单条记录。
+   * 缩写还原按"全段 before→after"粗粒度记录。
+   * 数字归一化按"全段 before→after"粗粒度记录。
+   */
+  correctDetailed(text: string): CorrectionResult {
+    if (!this.config.enabled || !text) return { text, changes: [] };
+    const changes: CorrectionRecord[] = [];
     let result = text;
 
     if (this.config.enableNumberNormalize) {
+      const before = result;
       result = this.normalizeNumbers(result);
+      if (result !== before) changes.push({ type: 'number', from: before, to: result });
     }
 
     if (this.config.enableAbbrevRestore) {
+      const before = result;
       result = this.restoreAbbreviations(result);
+      if (result !== before) changes.push({ type: 'abbrev', from: before, to: result });
     }
 
     if (this.config.enableHomophoneReplace) {
-      result = this.replaceHomophones(result);
+      // Iterate again with change tracking; reuse sortedWrongKeys for ordering.
+      for (const wrong of this.sortedWrongKeys) {
+        if (this.isSafeToReplace(result, wrong)) {
+          const canonical = this.phoneticMap.get(wrong)!.canonical;
+          const before = result;
+          result = result.split(wrong).join(canonical);
+          if (result !== before) {
+            changes.push({ type: 'homophone', from: wrong, to: canonical });
+          }
+        }
+      }
     }
 
-    return result;
+    return { text: result, changes };
   }
 
   /** 统计本次纠错命中了多少条同音字规则（用于监控/调试） */

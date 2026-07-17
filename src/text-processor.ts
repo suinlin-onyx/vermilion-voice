@@ -12,12 +12,21 @@
 // - Short noise filtering
 // - tick_force() timer support
 
-import { FinanceCorrector } from './finance-corrector';
+import { FinanceCorrector, CorrectionRecord } from './finance-corrector';
 
 interface TickResult {
   text: string;
   status: 'newline' | 'continuous';
 }
+
+export interface CorrectionLogEntry {
+  ts: number;
+  original: string;
+  corrected: string;
+  changes: CorrectionRecord[];
+}
+
+export type CorrectionLogger = (entry: CorrectionLogEntry) => void;
 
 
 // Characters that are legitimate to repeat ≥3 times (e.g. laughter, onomatopoeia)
@@ -54,6 +63,12 @@ export class TextProcessor {
   /** Inject finance corrector (called from main.ts after loading finance-terms.json). */
   setFinanceCorrector(corrector: FinanceCorrector | null) {
     this.financeCorrector = corrector;
+  }
+
+  private correctionLogger: CorrectionLogger | null = null;
+  /** Hook for persisting correction audit entries. Called once per preprocess() with changes.length > 0. */
+  setCorrectionLogger(logger: CorrectionLogger | null) {
+    this.correctionLogger = logger;
   }
 
   /** Update config without recreating — preserves all runtime state. */
@@ -263,7 +278,17 @@ export class TextProcessor {
     text = this.collapseRepeats(text);
     // Finance domain correction (homophone + abbreviation + number)
     if (this.financeCorrector) {
-      text = this.financeCorrector.correct(text);
+      const pre = text;
+      const result = this.financeCorrector.correctDetailed(text);
+      if (this.correctionLogger && result.changes.length > 0) {
+        this.correctionLogger({
+          ts: Date.now(),
+          original: pre,
+          corrected: result.text,
+          changes: result.changes,
+        });
+      }
+      text = result.text;
     }
     return text.trim();
   }

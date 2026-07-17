@@ -1172,12 +1172,25 @@ export default class VermilionVoicePlugin extends Plugin {
   // ---- Settings ----
 
   async loadSettings() {
-    const saved = await this.loadData() || {};
+    const saved = (await this.loadData()) || {};
     this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
+    // Defensive migration: explicit nullish-guards for v0.3.0 fields.
+    // Object.assign() preserves defaults when source key is missing, but if the
+    // saved JSON ever carries an explicit null/undefined for a newer key we want
+    // the default to win rather than disable the feature silently.
+    const m: any = this.settings;
+    if (m.correctionLogEnabled == null) m.correctionLogEnabled = DEFAULT_SETTINGS.correctionLogEnabled;
+    if (!m.correctionLogPath) m.correctionLogPath = DEFAULT_SETTINGS.correctionLogPath;
+    if (!m.correctionLogMaxBytes || m.correctionLogMaxBytes <= 0) m.correctionLogMaxBytes = DEFAULT_SETTINGS.correctionLogMaxBytes;
+    if (m.autoStopEnabled == null) m.autoStopEnabled = DEFAULT_SETTINGS.autoStopEnabled;
+    if (!m.autoStopSilenceMs || m.autoStopSilenceMs < 0) m.autoStopSilenceMs = DEFAULT_SETTINGS.autoStopSilenceMs;
+    if (m.autoStopBeepEnabled == null) m.autoStopBeepEnabled = DEFAULT_SETTINGS.autoStopBeepEnabled;
     // Migrate legacy autoSaveToNote → outputToNote
     if ((saved as any).autoSaveToNote && !saved.outputToNote) {
       this.settings.outputToNote = true;
     }
+    // Trace loaded values to aid future debugging
+    this.addLog(`[settings] autoStop=${m.autoStopEnabled} silenceMs=${m.autoStopSilenceMs} beep=${m.autoStopBeepEnabled} corrLog=${m.correctionLogEnabled} corrPath=${m.correctionLogPath}`);
   }
 
   async saveSettings() {

@@ -3,6 +3,8 @@ import { t } from './i18n';
 
 export const VIEW_TYPE = 'vermilion-voice-view';
 
+export type StopReason = 'manual' | 'auto' | 'error' | 'close';
+
 export class VermilionVoiceView extends ItemView {
   private isRunning = false;
   private statusEl: HTMLElement;
@@ -12,7 +14,14 @@ export class VermilionVoiceView extends ItemView {
   private btnStart: HTMLButtonElement;
   private btnStop: HTMLButtonElement;
   private btnClear: HTMLButtonElement;
+  private activityEl: HTMLElement;
   private segCount = 0;
+
+  // Activity clock state (auto-stop countdown)
+  private lastActivityTime = 0;
+  private autoStopTimeoutMs = 0;
+  private autoStopEnabled = false;
+  private activityClockTimer: number = 0;
 
   // Callbacks set by main plugin
   onStart: (() => Promise<void>) | null = null;
@@ -65,6 +74,13 @@ export class VermilionVoiceView extends ItemView {
       cls: 'vermilion-voice-btn vermilion-voice-btn-clear',
     });
 
+    // Auto-stop countdown indicator (rightmost)
+    this.activityEl = controls.createEl('span', {
+      text: '',
+      cls: 'vermilion-voice-activity',
+    });
+    this.activityEl.style.display = 'none';
+
     this.btnStart.addEventListener('click', async () => {
       if (this.onStart) {
         this.btnStart.disabled = true;
@@ -84,11 +100,7 @@ export class VermilionVoiceView extends ItemView {
     });
 
     this.btnStop.addEventListener('click', () => {
-      this.isRunning = false;
-      this.btnStart.disabled = false;
-      this.btnStop.disabled = true;
-      this.btnClear.disabled = false;
-      this.setStatus('idle', t('status.stopped'));
+      // State update is driven by main.ts via setStopped() once stopRecognition() completes.
       if (this.onStop) this.onStop();
     });
 
@@ -110,12 +122,94 @@ export class VermilionVoiceView extends ItemView {
   }
 
   async onClose() {
+    this.stopActivityClock();
     if (this.isRunning && this.onStop) this.onStop();
+  }
+
+  /**
+   * Unified stopped-state UI update, driven by main.ts after stopRecognition().
+   * Replaces the inline state mutation that previously lived in btnStop's click handler.
+   */
+  setStopped(reason: StopReason = 'manual') {
+    this.isRunning = false;
+    this.btnStart.disabled = false;
+    this.btnStop.disabled = true;
+    this.btnClear.disabled = false;
+    this.stopActivityClock();
+    if (reason === 'auto') {
+      this.setActivityText(t('view.activity.autoStopped'));
+    } else if (reason !== 'error') {
+      // 'manual' | 'close': hide countdown; 'error': leave status alone for caller.
+      this.hideActivity();
+    }
+    if (reason !== 'error') {
+      this.setStatus('idle', t('status.stopped'));
+    }
   }
 
   setStatus(cls: string, text: string) {
     this.statusEl.className = 'vermilion-voice-status vermilion-voice-' + cls;
     this.statusEl.textContent = text;
+  }
+
+  // ---- Activity clock (auto-stop countdown) ----
+
+  /** Begin countdown rendering. Called by main.ts after startSilenceWatchdog(). */
+  startActivityClock(lastActivityTime: number, timeoutMs: number, enabled: boolean) {
+    this.stopActivityClock();
+    this.lastActivityTime = lastActivityTime;
+    this.autoStopTimeoutMs = timeoutMs;
+    this.autoStopEnabled = enabled;
+    if (!enabled || timeoutMs <= 0) {
+      this.hideActivity();
+      return;
+    }
+    this.activityEl.style.display = '';
+    this.tickActivityClock();
+    this.activityClockTimer = window.setInterval(() => this.tickActivityClock(), 1000);
+  }
+
+  /** Reset the idle clock immediately when a new recognition event arrives. */
+  updateActivityTime(ts: number) {
+    if (!this.activityClockTimer) return;  // not running
+    this.lastActivityTime = ts;
+    this.tickActivityClock();
+  }
+
+  stopActivityClock() {
+    if (this.activityClockTimer) {
+      clearInterval(this.activityClockTimer);
+      this.activityClockTimer = 0;
+    }
+  }
+
+  private tickActivityClock() {
+    if (!this.autoStopEnabled || this.autoStopTimeoutMs <= 0) {
+      this.hideActivity();
+      return;
+    }
+    const idleSec = Math.floor((Date.now() - this.lastActivityTime) / 1000);
+    const remainingMs = this.autoStopTimeoutMs - idleSec * 1000;
+    if (idleSec < 0) {
+      this.hideActivity();
+      return;
+    }
+    this.activityEl.textContent = `${t('view.activity.lastSpeech')} ${idleSec}s`;
+    this.activityEl.classList.toggle('vermilion-voice-activity-warn', remainingMs <= 10_000 && remainingMs > 0);
+    this.activityEl.classList.toggle('vermilion-voice-activity-imminent', remainingMs <= 5_000 && remainingMs > 0);
+    this.activityEl.classList.remove('vermilion-voice-activity-stopped');
+  }
+
+  private setActivityText(text: string) {
+    this.activityEl.textContent = text;
+    this.activityEl.classList.remove('vermilion-voice-activity-warn', 'vermilion-voice-activity-imminent');
+    this.activityEl.classList.add('vermilion-voice-activity-stopped');
+  }
+
+  private hideActivity() {
+    this.activityEl.textContent = '';
+    this.activityEl.classList.remove('vermilion-voice-activity-warn', 'vermilion-voice-activity-imminent', 'vermilion-voice-activity-stopped');
+    this.activityEl.style.display = 'none';
   }
 
   setBuffer(seconds: number) {

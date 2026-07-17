@@ -96,6 +96,8 @@ const translations: Record<Lang, Record<string, string>> = {
     'view.placeholder': '加载模型后点击"开始识别"开始实时语音识别',
     'view.buffer': '缓冲',
     'view.segments': '段数',
+    'view.activity.lastSpeech': '距上次语音',
+    'view.activity.autoStopped': '已自动停止',
 
     // Status messages
     'status.ready': '模型就绪 — 开始识别',
@@ -209,6 +211,8 @@ const translations: Record<Lang, Record<string, string>> = {
     'view.placeholder': 'Load models then click "Start" to begin real-time speech recognition',
     'view.buffer': 'Buffer',
     'view.segments': 'Segments',
+    'view.activity.lastSpeech': 'Last speech',
+    'view.activity.autoStopped': 'Auto-stopped',
 
     // Status messages
     'status.ready': 'Models ready — start recognition',

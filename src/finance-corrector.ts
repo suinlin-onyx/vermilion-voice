@@ -239,19 +239,55 @@ export class FinanceCorrector {
   private normalizeNumbers(text: string): string {
     let result = text;
 
-    // "百分之X点Y" → "X.Y%"
-    result = result.replace(/百分之([零一二三四五六七八九十]+)点([零一二三四五六七八九]+)/g, (_, intPart, decPart) => {
-      const intNum = this.chineseToArabicSimple(intPart);
+    // 1. "百分之X点Y" → "X.Y%"
+    result = result.replace(/百分之([零一二三四五六七八九十百千万亿]+)点([零一二三四五六七八九]+)/g, (_, intPart, decPart) => {
+      const intNum = this.chineseToArabic(intPart);
+      if (intNum === null) return _;
       const decNum = decPart.split('').map(c => this.chineseDigitToNum(c)).join('');
       return `${intNum}.${decNum}%`;
     });
 
-    // "百分之X" → "X%"
-    result = result.replace(/百分之([零一二三四五六七八九十百千万]+)/g, (_, num) => {
-      const n = this.chineseToArabicSimple(num);
-      if (n !== num) return `${n}%`;
+    // 2. "百分X点Y" (漏"之") → "X.Y%"
+    result = result.replace(/百分(?<![百])([零一二三四五六七八九十百千万亿]+)点([零一二三四五六七八九]+)/g, (_, intPart, decPart) => {
+      const intNum = this.chineseToArabic(intPart);
+      if (intNum === null) return _;
+      const decNum = decPart.split('').map(c => this.chineseDigitToNum(c)).join('');
+      return `${intNum}.${decNum}%`;
+    });
+
+    // 3. "百分之X" → "X%"
+    result = result.replace(/百分之([零一二三四五六七八九十百千万亿]+)/g, (_, num) => {
+      const n = this.chineseToArabic(num);
+      if (n !== null) return `${n}%`;
       return _;
     });
+
+    // 4. "百分X" (漏"之") → "X%"
+    result = result.replace(/百分(?<![百])([零一二三四五六七八九十百千万亿]+)/g, (_, num) => {
+      const n = this.chineseToArabic(num);
+      if (n !== null) return `${n}%`;
+      return _;
+    });
+
+    // 5. "X点Y" (无百分比前缀) → "X.Y"
+    result = result.replace(/([零一二三四五六七八九十百千万亿]+)点([零一二三四五六七八九]+)/g, (_, intPart, decPart) => {
+      const intNum = this.chineseToArabic(intPart);
+      if (intNum === null) return _;
+      const decNum = decPart.split('').map(c => this.chineseDigitToNum(c)).join('');
+      return `${intNum}.${decNum}`;
+    });
+
+    // 6. 中文数字 + 量词/单位 → 阿拉伯数字 + 单位
+    //    单位集保守选择，避免误命中日常文本
+    const units = '件亿元万吨亩人户架艘辆台套枚倍桶袋箱盒袋打条根棵粒颗座场';
+    result = result.replace(
+      new RegExp(`([零一二三四五六七八九十百千万]+)([${units}])`, 'g'),
+      (_, num, unit) => {
+        const n = this.chineseToArabic(num);
+        if (n !== null) return `${n}${unit}`;
+        return _;
+      },
+    );
 
     return result;
   }
@@ -264,22 +300,61 @@ export class FinanceCorrector {
     return map[c] ?? '';
   }
 
-  /** 简化版中文数字转换（仅支持 X / 十几 / 二十几 / X百 / X千 / X万） */
-  private chineseToArabicSimple(s: string): string {
-    if (/^[零一二三四五六七八九]$/.test(s)) {
-      return this.chineseDigitToNum(s);
+  /**
+   * Comprehensive Chinese integer parser. Supports:
+   *   - digits 零-九
+   *   - multipliers 十/百/千/万/亿
+   *   - implicit 一 in 十五 → 15, 百五 → 105 (only at section start)
+   *   - zero placeholders 零 between digits
+   * Returns null when input contains non-digit / non-multiplier characters
+   * (e.g. 点 = decimal point is handled separately by the caller).
+   */
+  private chineseToArabic(s: string): number | null {
+    if (!s) return null;
+    const digit: Record<string, number> = {
+      '零': 0, '一': 1, '二': 2, '三': 3, '四': 4,
+      '五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
+    };
+    let result = 0;   // 亿-级累计
+    let section = 0;  // 万-级累计
+    let current = 0;  // 当前个位
+    const flush = () => { section += current; current = 0; };
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch in digit) {
+        current = digit[ch];
+        continue;
+      }
+      if (ch === '十') {
+        // "十五" → current is undefined at start; treat as 1
+        section += (current === 0 && i === 0) ? 10 : current * 10;
+        current = 0;
+        continue;
+      }
+      if (ch === '百') {
+        section += (current || 1) * 100;
+        current = 0;
+        continue;
+      }
+      if (ch === '千') {
+        section += (current || 1) * 1000;
+        current = 0;
+        continue;
+      }
+      if (ch === '万') {
+        flush();
+        result += section * 10000;
+        section = 0;
+        continue;
+      }
+      if (ch === '亿') {
+        flush();
+        result += section * 100000000;
+        section = 0;
+        continue;
+      }
+      return null;
     }
-    if (/^十[零一二三四五六七八九]?$/.test(s)) {
-      const rest = s.slice(1);
-      if (rest === '') return '10';
-      return '1' + this.chineseDigitToNum(rest);
-    }
-    if (/^二?十[零一二三四五六七八九]$/.test(s)) {
-      const tens = s[0] === '二' ? '2' : (s[0] === '十' ? '1' : this.chineseDigitToNum(s[0]));
-      const ones = this.chineseDigitToNum(s[2]);
-      return tens + ones;
-    }
-    // 更复杂（百千万）超出范围，原样返回
-    return s;
+    return result + section + current;
   }
 }

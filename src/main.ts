@@ -303,6 +303,7 @@ export default class VermilionVoicePlugin extends Plugin {
   // Silence watchdog (Feature 2): auto-stop when no recognition activity for N ms.
   private silenceWatchdog: number = 0;
   private lastActivityTime: number = 0;
+  private isStopping: boolean = false;
 
   private addLog(msg: string) {
     const ts = Date.now();
@@ -388,7 +389,7 @@ export default class VermilionVoicePlugin extends Plugin {
   }
 
   onunload() {
-    this.stopRecognition();
+    this.stopRecognition('unload');
     if (this.workerCleanupTimer) { clearTimeout(this.workerCleanupTimer); this.workerCleanupTimer = 0; }
     // Terminate workers on plugin unload
     if (this.vadWorker) { this.vadWorker.terminate(); this.vadWorker = null; }
@@ -448,12 +449,13 @@ export default class VermilionVoicePlugin extends Plugin {
   // ---- Feature 2: silence watchdog + auto-stop beep ----
 
   /** Reset inactivity timer; called on VAD segment / ASR result / startRecognition. */
-  private bumpActivity() {
+  private bumpActivity(view?: VermilionVoiceView) {
     this.lastActivityTime = Date.now();
+    if (view) view.updateActivityTime(this.lastActivityTime);
   }
 
   /** Begin periodic check; auto-stop if no activity for autoStopSilenceMs. */
-  private startSilenceWatchdog() {
+  private startSilenceWatchdog(view: VermilionVoiceView) {
     this.stopSilenceWatchdog();
     this.lastActivityTime = Date.now();
     this.silenceWatchdog = window.setInterval(() => {
@@ -462,22 +464,27 @@ export default class VermilionVoicePlugin extends Plugin {
       if (idle >= this.settings.autoStopSilenceMs) {
         this.addLog(`[auto-stop] idle ${(idle/1000).toFixed(0)}s ≥ ${(this.settings.autoStopSilenceMs/1000).toFixed(0)}s, stopping`);
         if (this.settings.autoStopBeepEnabled) this.playAutoStopBeep();
-        this.stopRecognition();
+        // 'unload' reason would skip view update; here we want view sync → 'auto'.
+        this.stopRecognition('auto');
       }
     }, 10 * 1000);
+    view.startActivityClock(this.lastActivityTime, this.settings.autoStopSilenceMs, this.settings.autoStopEnabled);
   }
 
   private stopSilenceWatchdog() {
     if (this.silenceWatchdog) { clearInterval(this.silenceWatchdog); this.silenceWatchdog = 0; }
   }
 
-  /** Synthesize a brief 880 Hz sine beep (250 ms, gain envelope). */
+  /**
+   * Synthesize a brief 880 Hz sine beep (250 ms, gain envelope).
+   * Uses an INDEPENDENT AudioContext so the shared recording context isn't cut off
+   * by the immediate close() in stopRecognition() that follows.
+   */
   private playAutoStopBeep() {
+    let ctx: AudioContext | null = null;
     try {
       const Ctx = (window.AudioContext || (window as any).webkitAudioContext) as typeof AudioContext;
-      const ctx: AudioContext = this.audioCtx || new Ctx();
-      // Some browsers suspend a freshly-created context; resume briefly.
-      if (ctx.state === 'suspended') { try { ctx.resume(); } catch {} }
+      ctx = new Ctx();
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = 'sine';
@@ -489,8 +496,11 @@ export default class VermilionVoicePlugin extends Plugin {
       osc.connect(gain).connect(ctx.destination);
       osc.start(t);
       osc.stop(t + 0.26);
+      // Close context shortly after beep ends
+      osc.onended = () => { try { ctx?.close(); } catch {} ctx = null; };
     } catch (e: any) {
       this.addLog(`[auto-stop] beep failed: ${e.message}`);
+      if (ctx) { try { ctx.close(); } catch {} }
     }
   }
 
@@ -560,7 +570,7 @@ export default class VermilionVoicePlugin extends Plugin {
       await this.startMic(view);
       this.addLog('[step] startMic done');
       // Start silence watchdog (auto-stop after inactivity)
-      this.startSilenceWatchdog();
+      this.startSilenceWatchdog(view);
       this.flushLog('startRecognition-ok');
     } catch (e: any) {
       this.addLog(`ERROR: ${e.message}\n${e.stack}`);
@@ -571,8 +581,15 @@ export default class VermilionVoicePlugin extends Plugin {
     }
   }
 
-  async stopRecognition() {
-    this.addLog('STOP requested');
+  async stopRecognition(reason: 'manual' | 'auto' | 'unload' | 'close' | 'error' = 'manual') {
+    // Guard against re-entrant calls (manual click + watchdog firing in same tick)
+    if (this.isStopping) {
+      this.addLog(`STOP ignored (already stopping, requested: ${reason})`);
+      return;
+    }
+    this.isStopping = true;
+    try {
+    this.addLog(`STOP requested (reason=${reason})`);
     // Stop tick timer
     if (this.tickTimer) { clearInterval(this.tickTimer); this.tickTimer = 0; }
     // Stop silence watchdog (auto-stop)
@@ -640,6 +657,20 @@ export default class VermilionVoicePlugin extends Plugin {
 
     this.asrBusy = false;
     this.flushLog('stop');
+
+    // Sync View UI (button state + activity clock). Skip for unload (vault closing).
+    if (reason !== 'unload') {
+      const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE);
+      const view = leaves.length > 0 ? leaves[0].view as VermilionVoiceView : null;
+      if (view) {
+        if (reason === 'auto') view.setStopped('auto');
+        else if (reason === 'error') view.setStopped('error');
+        else view.setStopped('manual');
+      }
+    }
+    } finally {
+      this.isStopping = false;
+    }
   }
 
   waitForAsrDrain(): Promise<void> {
@@ -826,7 +857,7 @@ export default class VermilionVoicePlugin extends Plugin {
         break;
       case 'segment':
         this.addLog(`VAD segment ${(msg.startMs/1000).toFixed(1)}s-${(msg.endMs/1000).toFixed(1)}s`);
-        this.bumpActivity();
+        this.bumpActivity(view);
         this.dispatchSegment(msg.audio, msg.startMs, msg.endMs, msg.reason);
         break;
       case 'error':
@@ -859,13 +890,13 @@ export default class VermilionVoicePlugin extends Plugin {
         break;
       case 'result': {
         this.addLog(`ASR result: "${msg.text.slice(0, 40)}..." reason=${msg.reason || 'silence'}`);
-        this.bumpActivity();
+        this.bumpActivity(view);
         this.handleAsrResult(msg.text, msg.startMs, msg.endMs, msg.reason, view, msg.perf);
         break;
       }
       case 'punc_result': {
         this.addLog(`ASR punc_result: "${msg.text.slice(0, 40)}..."`);
-        this.bumpActivity();
+        this.bumpActivity(view);
         if (this.puncTimer) { clearTimeout(this.puncTimer); this.puncTimer = 0; }
         this.puncPending = null;
         const fromCarry = this.puncFromCarry;

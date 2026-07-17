@@ -160,3 +160,44 @@
 .vermilion-voice-setting-disabled input {
   opacity: 0.4;
 }
+
+/* Activity clock — auto-stop countdown, rightmost in controls row */
+.vermilion-voice-controls {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.vermilion-voice-activity {
+  margin-left: auto;
+  font-size: 0.75rem;
+  font-family: var(--font-monospace);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.vermilion-voice-activity-warn {
+  color: var(--text-error);
+  font-weight: 600;
+}
+
+.vermilion-voice-activity-imminent {
+  color: var(--text-error);
+  font-weight: 700;
+  animation: vermilion-voice-activity-pulse 1s ease-in-out infinite;
+}
+
+@keyframes vermilion-voice-activity-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vermilion-voice-activity-imminent {
+    animation: none;
+  }
+}
+
+.vermilion-voice-activity-stopped {
+  color: var(--text-error);
+  font-weight: 600;
+}

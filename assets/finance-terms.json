@@ -147265,6 +147265,54 @@
     "成交凉": {
       "canonical": "成交量",
       "weight": 0.5
+    },
+    "高氏扫描": {
+      "canonical": "高市早苗",
+      "weight": 0.85
+    },
+    "抛速扫描": {
+      "canonical": "高市早苗",
+      "weight": 0.85
+    },
+    "高丽早们": {
+      "canonical": "高市早苗",
+      "weight": 0.85
+    },
+    "霍尔摩夫": {
+      "canonical": "霍尔木兹",
+      "weight": 0.85
+    },
+    "霍尔穆兹": {
+      "canonical": "霍尔木兹",
+      "weight": 0.85
+    },
+    "国民党承诺": {
+      "canonical": "自民党承诺",
+      "weight": 0.75
+    },
+    "传朗普": {
+      "canonical": "特朗普",
+      "weight": 0.85
+    },
+    "川普总统": {
+      "canonical": "特朗普",
+      "weight": 0.9
+    },
+    "卢比奥可": {
+      "canonical": "卢比奥",
+      "weight": 0.85
+    },
+    "哈尔克岛": {
+      "canonical": "哈尔克岛",
+      "weight": 1
+    },
+    "哈尔克": {
+      "canonical": "哈尔克岛",
+      "weight": 0.85
+    },
+    "万斯": {
+      "canonical": "万斯",
+      "weight": 1
     }
   },
   "abbreviations": [
@@ -147319,7 +147367,7 @@
   },
   "stats": {
     "canonicalCount": 21081,
-    "phoneticMapCount": 31544,
+    "phoneticMapCount": 31556,
     "abbrCount": 37,
     "seedCount": 85,
     "autoAdded": 20993,

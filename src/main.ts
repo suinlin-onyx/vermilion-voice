@@ -468,6 +468,7 @@ export default class VermilionVoicePlugin extends Plugin {
         this.stopRecognition('auto');
       }
     }, 10 * 1000);
+    this.addLog(`[activity-clock] view.startActivityClock lastActivityTime=${this.lastActivityTime} timeoutMs=${this.settings.autoStopSilenceMs} enabled=${this.settings.autoStopEnabled}`);
     view.startActivityClock(this.lastActivityTime, this.settings.autoStopSilenceMs, this.settings.autoStopEnabled);
   }
 

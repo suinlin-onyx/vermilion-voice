@@ -17,6 +17,10 @@ let vadModelBuf: ArrayBuffer | null = null;
 let totalVadMs = 0;
 let vadCallCount = 0;
 
+// GC tracking: count how many times fullAudio was trimmed (H1 fix verification)
+let trimCount = 0;
+let maxBufferSamples = 0;
+
 let running = false;
 let fullAudio = new Float32Array(0);
 let vadState = 'SILENCE';
@@ -137,6 +141,22 @@ async function processChunk(chunk: Float32Array) {
   newBuf.set(chunk, fullAudio.length);
   fullAudio = newBuf;
 
+  // Track peak buffer size for diagnostics
+  if (fullAudio.length > maxBufferSamples) maxBufferSamples = fullAudio.length;
+
+  // H1: Trim fullAudio when in SILENCE to prevent unbounded growth.
+  // Without this trim, 1h recording → 230MB accumulated in worker heap,
+  // 3h → 690MB. With trim, steady-state stays at ~few KB during silence.
+  // Safe to trim in SILENCE because:
+  //   - speechSamples already holds the in-progress segment
+  //   - pre-roll is read from the most recent (preRollMs + buffer) of fullAudio
+  //   - on next SPEECH transition, indices are recalculated relative to trimmed buffer
+  if (vadState === 'SILENCE' && fullAudio.length > preRollSamples + 1600) {
+    const keepFrom = fullAudio.length - (preRollSamples + 1600);
+    fullAudio = fullAudio.slice(keepFrom);
+    trimCount++;
+  }
+
   // VAD fbank
   const { feat, featLen, dim } = vadFbank.accept_waveform(chunk, false);
   if (featLen === 0) return;
@@ -251,6 +271,15 @@ function reset() {
   for (let i = 0; i < 4; i++) vadCaches[i] = new Float32Array(128 * 19);
 }
 
+/** Diagnostic: report buffer stats. Sent on stop/reset to main for logging. */
+function getBufferStats() {
+  return {
+    trimCount,
+    maxBufferSamples,
+    currentLength: fullAudio.length,
+  };
+}
+
 // ---- Message handler ----
 self.onmessage = async (e: MessageEvent<MainToVad>) => {
   const msg = e.data;
@@ -274,6 +303,8 @@ self.onmessage = async (e: MessageEvent<MainToVad>) => {
         if (vadState === 'SPEECH' && speechSamples.length > 0) {
           emitSpeech('silence');
         }
+        const stats = getBufferStats();
+        post({ type: 'progress', phase: 'mem', pct: 0, log: `vad-buffer trimCount=${stats.trimCount} maxSamples=${stats.maxBufferSamples} (${(stats.maxBufferSamples/16).toFixed(0)}ms)` });
         reset();
         break;
       }

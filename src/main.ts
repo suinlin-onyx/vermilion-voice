@@ -313,6 +313,25 @@ export default class VermilionVoicePlugin extends Plugin {
     if (this.logBuf.length > 500) this.logBuf = this.logBuf.slice(-300);
   }
 
+  /** Track long-run memory: log RSS every ~5 min when recording is active. */
+  private lastLongRunMemLogMs: number = 0;
+  private recordingStartMs: number = 0;
+  private maybeLogLongRunMem() {
+    if (!this.recordingStartMs) return;  // not recording
+    const now = Date.now();
+    const elapsed = now - this.recordingStartMs;
+    const sinceLast = now - this.lastLongRunMemLogMs;
+    // First sample at 5 min, then every 5 min
+    if (this.lastLongRunMemLogMs === 0) {
+      if (elapsed < 5 * 60 * 1000) return;
+    } else if (sinceLast < 5 * 60 * 1000) {
+      return;
+    }
+    this.lastLongRunMemLogMs = now;
+    const mins = Math.floor(elapsed / 60000);
+    this.addLog(`[mem:long-run ${mins}min] ${memLabel()}`);
+  }
+
   private flushLog(reason: string) {
     if (this.logBuf.length === 0) return;
     try {
@@ -552,6 +571,10 @@ export default class VermilionVoicePlugin extends Plugin {
             if (this.settings.outputToNote) this.appendToNote(r.text);
           }
         }
+        // H2: Long-run RSS sampling. Every 5 min print memory snapshot so user
+        // can verify no leak during multi-hour recordings. Without this we have
+        // no visibility into memory growth during the run.
+        this.maybeLogLongRunMem();
       }, this.settings.outputInterval);
 
       // Cancel pending worker cleanup timer
@@ -570,6 +593,9 @@ export default class VermilionVoicePlugin extends Plugin {
       this.addLog('[step] starting mic...');
       await this.startMic(view);
       this.addLog('[step] startMic done');
+      // Record start time for long-run RSS monitoring
+      this.recordingStartMs = Date.now();
+      this.lastLongRunMemLogMs = 0;
       // Start silence watchdog (auto-stop after inactivity)
       this.startSilenceWatchdog(view);
       this.flushLog('startRecognition-ok');
@@ -595,6 +621,12 @@ export default class VermilionVoicePlugin extends Plugin {
     if (this.tickTimer) { clearInterval(this.tickTimer); this.tickTimer = 0; }
     // Stop silence watchdog (auto-stop)
     this.stopSilenceWatchdog();
+    // Reset long-run memory tracking; emit final snapshot
+    const runMin = this.recordingStartMs ? Math.floor((Date.now() - this.recordingStartMs) / 60000) : 0;
+    if (this.recordingStartMs) {
+      this.addLog(`[mem:long-run final ${runMin}min] ${memLabel()}`);
+      this.recordingStartMs = 0;
+    }
     // Flush text processor (sets needsSessionNewline for next session)
     const parts = this.textProc.flush(Date.now());
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE);

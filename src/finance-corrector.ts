@@ -240,7 +240,7 @@ export class FinanceCorrector {
     let result = text;
 
     // 1. "百分之X点Y" → "X.Y%"
-    result = result.replace(/百分之([零一二三四五六七八九十百千万亿]+)点([零一二三四五六七八九]+)/g, (_, intPart, decPart) => {
+    result = result.replace(/百分之([零一二三四五六七八九十百千万两亿]+)点([零一二三四五六七八九]+)/g, (_, intPart, decPart) => {
       const intNum = this.chineseToArabic(intPart);
       if (intNum === null) return _;
       const decNum = decPart.split('').map(c => this.chineseDigitToNum(c)).join('');
@@ -248,7 +248,7 @@ export class FinanceCorrector {
     });
 
     // 2. "百分X点Y" (漏"之") → "X.Y%"
-    result = result.replace(/百分(?<![百])([零一二三四五六七八九十百千万亿]+)点([零一二三四五六七八九]+)/g, (_, intPart, decPart) => {
+    result = result.replace(/百分(?<![百])([零一二三四五六七八九十百千万两亿]+)点([零一二三四五六七八九]+)/g, (_, intPart, decPart) => {
       const intNum = this.chineseToArabic(intPart);
       if (intNum === null) return _;
       const decNum = decPart.split('').map(c => this.chineseDigitToNum(c)).join('');
@@ -256,21 +256,21 @@ export class FinanceCorrector {
     });
 
     // 3. "百分之X" → "X%"
-    result = result.replace(/百分之([零一二三四五六七八九十百千万亿]+)/g, (_, num) => {
+    result = result.replace(/百分之([零一二三四五六七八九十百千万两亿]+)/g, (_, num) => {
       const n = this.chineseToArabic(num);
       if (n !== null) return `${n}%`;
       return _;
     });
 
     // 4. "百分X" (漏"之") → "X%"
-    result = result.replace(/百分(?<![百])([零一二三四五六七八九十百千万亿]+)/g, (_, num) => {
+    result = result.replace(/百分(?<![百])([零一二三四五六七八九十百千万两亿]+)/g, (_, num) => {
       const n = this.chineseToArabic(num);
       if (n !== null) return `${n}%`;
       return _;
     });
 
     // 5. "X点Y" (无百分比前缀) → "X.Y"
-    result = result.replace(/([零一二三四五六七八九十百千万亿]+)点([零一二三四五六七八九]+)/g, (_, intPart, decPart) => {
+    result = result.replace(/([零一二三四五六七八九十百千万两亿]+)点([零一二三四五六七八九]+)/g, (_, intPart, decPart) => {
       const intNum = this.chineseToArabic(intPart);
       if (intNum === null) return _;
       const decNum = decPart.split('').map(c => this.chineseDigitToNum(c)).join('');
@@ -280,9 +280,15 @@ export class FinanceCorrector {
     // 6. 中文数字 + 量词/单位 → 阿拉伯数字 + 单位
     //    单位集保守选择，避免误命中日常文本
     const units = '件亿元万吨亩人户架艘辆台套枚倍桶袋箱盒袋打条根棵粒颗座场';
+    // lookbehind (?<![几约近多余]) 跳过模糊量前缀，避免 "几十万 / 约三件" 被强转
     result = result.replace(
-      new RegExp(`([零一二三四五六七八九十百千万]+)([${units}])`, 'g'),
+      new RegExp(`(?<![几约近多余])([零一二三四五六七八九十百千万两]+)([${units}])`, 'g'),
       (_, num, unit) => {
+        // 防假阳性：
+        //   - "一X" 长度 1 通常是泛指量词（一条 / 一座 / 一件），跳过
+        //   - "千/万/亿" 长度 1 单独出现时，多半是 "几千 / 几万" 的残留，
+        //     强制转成 1000/10000 会曲解模糊量，跳过
+        if (num.length < 2) return _;
         const n = this.chineseToArabic(num);
         if (n !== null) return `${n}${unit}`;
         return _;
@@ -312,7 +318,7 @@ export class FinanceCorrector {
   private chineseToArabic(s: string): number | null {
     if (!s) return null;
     const digit: Record<string, number> = {
-      '零': 0, '一': 1, '二': 2, '三': 3, '四': 4,
+      '零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
       '五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
     };
     let result = 0;   // 亿-级累计

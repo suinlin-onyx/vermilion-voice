@@ -1569,10 +1569,13 @@ class VermilionVoiceSettingTab extends PluginSettingTab {
       .setName(t('settings.maxSpeechDuration'))
       .setDesc(t('settings.maxSpeechDuration.desc'))
       .addDropdown(d => {
-        d.addOption('3', s.language === 'en' ? '3s (short)' : '3 秒（短段）');
-        d.addOption('4', s.language === 'en' ? '4s (default)' : '4 秒（默认）');
-        d.addOption('6', s.language === 'en' ? '6s (long)' : '6 秒（长段）');
-        d.addOption('8', s.language === 'en' ? '8s (extra long)' : '8 秒（超长段）');
+        const isEn = s.language === 'en';
+        const unit = (n: number) => isEn ? `${n}s` : `${n} 秒`;
+        const wrap = (text: string) => isEn ? ` (${text})` : `（${text}）`;
+        d.addOption('3', `${unit(3)}${wrap(t('settings.maxSpeechDuration.short'))}`);
+        d.addOption('4', `${unit(4)}${wrap(t('settings.maxSpeechDuration.default'))}`);
+        d.addOption('6', `${unit(6)}${wrap(t('settings.maxSpeechDuration.long'))}`);
+        d.addOption('8', `${unit(8)}${wrap(t('settings.maxSpeechDuration.extra'))}`);
         d.setValue(String(s.maxSpeechDuration));
         d.onChange(async (v) => {
           this.plugin.settings.maxSpeechDuration = Number(v);

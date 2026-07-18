@@ -81,7 +81,6 @@ const translations: Record<Lang, Record<string, string>> = {
     'settings.micDevice.desc': '选择录音使用的麦克风。点击刷新获取设备列表（需授权麦克风权限）',
     'settings.micDevice.default': '默认麦克风',
     'settings.micDevice.refresh': '刷新设备列表',
-    'settings.micDevice.device': '设备',
 
     // Settings — Language
     'settings.language': '语言',
@@ -106,7 +105,6 @@ const translations: Record<Lang, Record<string, string>> = {
     'status.stopped': '已停止',
     'status.listening': '监听中...',
     'status.speaking': '说话中...',
-    'status.asr': '识别中...',
     'status.punc': '标点中...',
     'status.startupFailed': '启动失败',
 
@@ -196,7 +194,6 @@ const translations: Record<Lang, Record<string, string>> = {
     'settings.micDevice.desc': 'Select recording microphone. Click refresh to list devices (mic permission required)',
     'settings.micDevice.default': 'Default Microphone',
     'settings.micDevice.refresh': 'Refresh device list',
-    'settings.micDevice.device': 'Device',
 
     // Settings — Language
     'settings.language': 'Language',
@@ -221,7 +218,6 @@ const translations: Record<Lang, Record<string, string>> = {
     'status.stopped': 'Stopped',
     'status.listening': 'Listening...',
     'status.speaking': 'Speaking...',
-    'status.asr': 'Recognizing...',
     'status.punc': 'Punctuating...',
     'status.startupFailed': 'Startup failed',
 

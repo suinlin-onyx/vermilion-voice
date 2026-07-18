@@ -310,7 +310,10 @@ export default class VermilionVoicePlugin extends Plugin {
     const entry = `[${ts}] ${msg}`;
     this.logBuf.push(entry);
     debugLog(msg);
-    if (this.logBuf.length > 500) this.logBuf = this.logBuf.slice(-300);
+    // P0+1 fix: bump cap 500→5000 to keep more events between flushes.
+    // Long sessions (24 min+) generate 1500-2000 entries; old 500→300 truncate
+    // caused long-run mem markers (5/10/15/20 min) to be silently discarded.
+    if (this.logBuf.length > 5000) this.logBuf = this.logBuf.slice(-4000);
   }
 
   /** Track long-run memory: log RSS every ~5 min when recording is active. */
@@ -330,6 +333,10 @@ export default class VermilionVoicePlugin extends Plugin {
     this.lastLongRunMemLogMs = now;
     const mins = Math.floor(elapsed / 60000);
     this.addLog(`[mem:long-run ${mins}min] ${memLabel()}`);
+    // P0 fix: flushLog right after — without it, logBuf 500-entry cap would
+    // discard this marker before next stop/start. now each 5-min sample gets
+    // its own === TIMESTAMP — long-run-mem === section in the log file.
+    this.flushLog('long-run-mem');
   }
 
   private flushLog(reason: string) {

@@ -337,13 +337,13 @@ export default class VermilionVoicePlugin extends Plugin {
     try {
       const now = new Date();
       const ts = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')} ${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}:${String(now.getSeconds()).padStart(2,'0')}`;
-      const header = `\n\n## ${ts} — ${reason}\n\n`;
-      const body = this.logBuf.map(l => `- ${l}`).join('\n');
-      const file = this.pluginDir.replace(/\\/g, '/') + '/debug-log.md';
+      const header = `\n\n=== ${ts} — ${reason} ===\n\n`;
+      const body = this.logBuf.map(l => l).join('\n');
+      const file = this.pluginDir.replace(/\\/g, '/') + '/debug-log.log';
       const fs: any = (window as any).require?.('fs') || require('fs');
       // Append mode: create file with header if it doesn't exist, otherwise append
       if (!fs.existsSync(file)) {
-        fs.writeFileSync(file, `# Vermilion Voice Debug Log\n${header}${body}`, 'utf-8');
+        fs.writeFileSync(file, `Vermilion Voice Debug Log\n${header}${body}`, 'utf-8');
       } else {
         fs.appendFileSync(file, `${header}${body}`, 'utf-8');
       }

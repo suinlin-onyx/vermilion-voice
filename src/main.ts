@@ -4,6 +4,7 @@ import { VermilionVoiceView, VIEW_TYPE } from './view';
 import type { VermilionVoiceSettings, AppConfig, VadConfig } from './types';
 import type { VadToMain, AsrToMain } from './types';
 import { TextProcessor } from './text-processor';
+import { FinanceCorrector, FinanceTermsData, CorrectionRecord } from './finance-corrector';
 import { FlacEncoder } from './flac-encoder';
 import { AudioCaptureManager } from './audio-capture';
 import { t, setLanguage } from './i18n';
@@ -12,6 +13,25 @@ import { t, setLanguage } from './i18n';
 const DEBUG = true;
 const debugLog = (...args: any[]) => { if (DEBUG) console.log('[VV]', ...args); };
 const debugErr = (...args: any[]) => { if (DEBUG) console.error('[VV]', ...args); };
+
+/** Memory snapshot: RSS = total process memory (includes WASM), heap = JS heap, ext = native buffers */
+function memLabel(): string {
+  try {
+    const m = (process as any).memoryUsage();
+    return `heap=${(m.heapUsed/1048576).toFixed(0)}MB rss=${(m.rss/1048576).toFixed(0)}MB ext=${(m.external/1048576).toFixed(0)}MB`;
+  } catch { return 'mem:N/A'; }
+}
+function memRSS(): number {
+  try { return (process as any).memoryUsage().rss; } catch { return 0; }
+}
+
+/** Format epoch ms as ISO-like local time with milliseconds: 2026-07-18 10:33:05.525 */
+function formatLogTimestamp(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number, w = 2) => String(n).padStart(w, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+         `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+}
 
 // CDN URL for ONNX Runtime WASM (wasm-only bundle, ~11MB)
 const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort-wasm-simd-threaded.wasm';
@@ -243,6 +263,20 @@ const DEFAULT_SETTINGS: VermilionVoiceSettings = {
   maxLineChars: 90,
   maxSpeechDuration: 4.0,
 
+  // Finance corrector (loaded from assets/finance-terms.json)
+  financeCorrectorEnabled: true,
+  financeMinWeight: 0.7,
+
+  // Correction audit log (Feature 1)
+  correctionLogEnabled: true,
+  correctionLogPath: '04.录音文件/corrections.jsonl',
+  correctionLogMaxBytes: 5 * 1024 * 1024,  // 5 MB
+
+  // Auto-stop on silence (Feature 2)
+  autoStopEnabled: true,
+  autoStopSilenceMs: 60 * 1000,  // 1 minute
+  autoStopBeepEnabled: true,
+
 };
 
 export default class VermilionVoicePlugin extends Plugin {
@@ -274,12 +308,43 @@ export default class VermilionVoicePlugin extends Plugin {
   private puncPending: { text: string; startMs: number; endMs: number; view: VermilionVoiceView } | null = null;
   private puncFromCarry: boolean = false;
 
+  // Silence watchdog (Feature 2): auto-stop when no recognition activity for N ms.
+  private silenceWatchdog: number = 0;
+  private lastActivityTime: number = 0;
+  private isStopping: boolean = false;
+
   private addLog(msg: string) {
     const ts = Date.now();
-    const entry = `[${ts}] ${msg}`;
+    const entry = `[${formatLogTimestamp(ts)}] ${msg}`;
     this.logBuf.push(entry);
     debugLog(msg);
-    if (this.logBuf.length > 500) this.logBuf = this.logBuf.slice(-300);
+    // P0+1 fix: bump cap 500→5000 to keep more events between flushes.
+    // Long sessions (24 min+) generate 1500-2000 entries; old 500→300 truncate
+    // caused long-run mem markers (5/10/15/20 min) to be silently discarded.
+    if (this.logBuf.length > 5000) this.logBuf = this.logBuf.slice(-4000);
+  }
+
+  /** Track long-run memory: log RSS every ~5 min when recording is active. */
+  private lastLongRunMemLogMs: number = 0;
+  private recordingStartMs: number = 0;
+  private maybeLogLongRunMem() {
+    if (!this.recordingStartMs) return;  // not recording
+    const now = Date.now();
+    const elapsed = now - this.recordingStartMs;
+    const sinceLast = now - this.lastLongRunMemLogMs;
+    // First sample at 5 min, then every 5 min
+    if (this.lastLongRunMemLogMs === 0) {
+      if (elapsed < 5 * 60 * 1000) return;
+    } else if (sinceLast < 5 * 60 * 1000) {
+      return;
+    }
+    this.lastLongRunMemLogMs = now;
+    const mins = Math.floor(elapsed / 60000);
+    this.addLog(`[mem:long-run ${mins}min] ${memLabel()}`);
+    // P0 fix: flushLog right after — without it, logBuf 500-entry cap would
+    // discard this marker before next stop/start. now each 5-min sample gets
+    // its own === TIMESTAMP — long-run-mem === section in the log file.
+    this.flushLog('long-run-mem');
   }
 
   private flushLog(reason: string) {
@@ -287,13 +352,13 @@ export default class VermilionVoicePlugin extends Plugin {
     try {
       const now = new Date();
       const ts = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')} ${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}:${String(now.getSeconds()).padStart(2,'0')}`;
-      const header = `\n\n## ${ts} — ${reason}\n\n`;
-      const body = this.logBuf.map(l => `- ${l}`).join('\n');
-      const file = this.pluginDir.replace(/\\/g, '/') + '/debug-log.md';
+      const header = `\n\n=== ${ts} — ${reason} ===\n\n`;
+      const body = this.logBuf.map(l => l).join('\n');
+      const file = this.pluginDir.replace(/\\/g, '/') + '/debug-log.log';
       const fs: any = (window as any).require?.('fs') || require('fs');
       // Append mode: create file with header if it doesn't exist, otherwise append
       if (!fs.existsSync(file)) {
-        fs.writeFileSync(file, `# Vermilion Voice Debug Log\n${header}${body}`, 'utf-8');
+        fs.writeFileSync(file, `Vermilion Voice Debug Log\n${header}${body}`, 'utf-8');
       } else {
         fs.appendFileSync(file, `${header}${body}`, 'utf-8');
       }
@@ -308,6 +373,9 @@ export default class VermilionVoicePlugin extends Plugin {
     await this.loadSettings();
     setLanguage(this.settings.language);
     this.loadAppConfig();
+
+    // Load finance corrector dictionary (fail-soft: if missing, corrector stays null)
+    await this.loadFinanceCorrector();
 
     this.registerView(VIEW_TYPE, (leaf) => {
       const view = new VermilionVoiceView(leaf);
@@ -326,8 +394,36 @@ export default class VermilionVoicePlugin extends Plugin {
     });
   }
 
+  /** Load finance-terms.json and inject FinanceCorrector into TextProcessor. */
+  private async loadFinanceCorrector() {
+    try {
+      const fs: any = (globalThis as any).require?.('fs') || require('fs');
+      const path: any = (globalThis as any).require?.('path') || require('path');
+      const termsPath = path.join(this.pluginDir, 'finance-terms.json');
+      if (!fs.existsSync(termsPath)) {
+        this.addLog('[finance] finance-terms.json not found, corrector disabled');
+        return;
+      }
+      const raw = fs.readFileSync(termsPath, 'utf-8');
+      const data: FinanceTermsData = JSON.parse(raw);
+      const corrector = new FinanceCorrector(data, {
+        enabled: this.settings.financeCorrectorEnabled,
+        minWeight: this.settings.financeMinWeight,
+      });
+      this.textProc.setFinanceCorrector(corrector);
+      this.textProc.setCorrectionLogger((entry) => {
+        // Fire-and-forget; writer handles its own errors.
+        this.appendCorrectionLog(entry);
+      });
+      const stats = corrector.getStats();
+      this.addLog(`[finance] corrector loaded: ${stats.canonicalCount} canonical, ${stats.activePhoneticKeys} active phonetic keys, ${stats.abbrCount} abbreviations`);
+    } catch (e: any) {
+      this.addLog(`[finance] failed to load corrector: ${e.message}`);
+    }
+  }
+
   onunload() {
-    this.stopRecognition();
+    this.stopRecognition('unload');
     if (this.workerCleanupTimer) { clearTimeout(this.workerCleanupTimer); this.workerCleanupTimer = 0; }
     // Terminate workers on plugin unload
     if (this.vadWorker) { this.vadWorker.terminate(); this.vadWorker = null; }
@@ -347,6 +443,100 @@ export default class VermilionVoicePlugin extends Plugin {
     if (!leaf) return;
     await leaf.setViewState({ type: VIEW_TYPE, active: true });
     this.app.workspace.revealLeaf(leaf);
+  }
+
+  // ---- Feature 1: correction audit log (JSONL writer) ----
+
+  /** Persist a single correction entry to vault-relative JSONL, rotating on size threshold. */
+  private async appendCorrectionLog(entry: { ts: number; original: string; corrected: string; changes: CorrectionRecord[] }) {
+    if (!this.settings.correctionLogEnabled) return;
+    try {
+      const fs: any = (globalThis as any).require?.('fs') || require('fs');
+      const path: any = (globalThis as any).require?.('path') || require('path');
+      const vaultRoot = (this.app.vault.adapter as any).basePath as string;
+      const relPath = (this.settings.correctionLogPath || '').trim();
+      if (!relPath) return;
+      const absPath = path.join(vaultRoot, relPath);
+      // Ensure folder exists
+      try { fs.mkdirSync(path.dirname(absPath), { recursive: true }); } catch {}
+
+      // Rotate when existing file exceeds threshold
+      const maxBytes = Math.max(1024, this.settings.correctionLogMaxBytes || (5 * 1024 * 1024));
+      if (fs.existsSync(absPath)) {
+        const sz = fs.statSync(absPath).size;
+        if (sz >= maxBytes) {
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+          const ext = path.extname(absPath) || '.jsonl';
+          const base = absPath.slice(0, absPath.length - ext.length);
+          const archivePath = `${base}-${stamp}${ext}`;
+          fs.renameSync(absPath, archivePath);
+          this.addLog(`[correction-log] rotated → ${archivePath}`);
+        }
+      }
+
+      fs.appendFileSync(absPath, JSON.stringify(entry) + '\n', 'utf-8');
+    } catch (e: any) {
+      this.addLog(`[correction-log] write failed: ${e.message}`);
+    }
+  }
+
+  // ---- Feature 2: silence watchdog + auto-stop beep ----
+
+  /** Reset inactivity timer; called on VAD segment / ASR result / startRecognition. */
+  private bumpActivity(view?: VermilionVoiceView) {
+    this.lastActivityTime = Date.now();
+    if (view) view.updateActivityTime(this.lastActivityTime);
+  }
+
+  /** Begin periodic check; auto-stop if no activity for autoStopSilenceMs. */
+  private startSilenceWatchdog(view: VermilionVoiceView) {
+    this.stopSilenceWatchdog();
+    this.lastActivityTime = Date.now();
+    this.silenceWatchdog = window.setInterval(() => {
+      if (!this.settings.autoStopEnabled || this.settings.autoStopSilenceMs <= 0) return;
+      const idle = Date.now() - this.lastActivityTime;
+      if (idle >= this.settings.autoStopSilenceMs) {
+        this.addLog(`[auto-stop] idle ${(idle/1000).toFixed(0)}s ≥ ${(this.settings.autoStopSilenceMs/1000).toFixed(0)}s, stopping`);
+        if (this.settings.autoStopBeepEnabled) this.playAutoStopBeep();
+        // 'unload' reason would skip view update; here we want view sync → 'auto'.
+        this.stopRecognition('auto');
+      }
+    }, 10 * 1000);
+    this.addLog(`[activity-clock] view.startActivityClock lastActivityTime=${this.lastActivityTime} timeoutMs=${this.settings.autoStopSilenceMs} enabled=${this.settings.autoStopEnabled}`);
+    view.startActivityClock(this.lastActivityTime, this.settings.autoStopSilenceMs, this.settings.autoStopEnabled);
+  }
+
+  private stopSilenceWatchdog() {
+    if (this.silenceWatchdog) { clearInterval(this.silenceWatchdog); this.silenceWatchdog = 0; }
+  }
+
+  /**
+   * Synthesize a brief 880 Hz sine beep (250 ms, gain envelope).
+   * Uses an INDEPENDENT AudioContext so the shared recording context isn't cut off
+   * by the immediate close() in stopRecognition() that follows.
+   */
+  private playAutoStopBeep() {
+    let ctx: AudioContext | null = null;
+    try {
+      const Ctx = (window.AudioContext || (window as any).webkitAudioContext) as typeof AudioContext;
+      ctx = new Ctx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 880;
+      const t = ctx.currentTime;
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(0.3, t + 0.02);
+      gain.gain.linearRampToValueAtTime(0, t + 0.25);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.26);
+      // Close context shortly after beep ends
+      osc.onended = () => { try { ctx?.close(); } catch {} ctx = null; };
+    } catch (e: any) {
+      this.addLog(`[auto-stop] beep failed: ${e.message}`);
+      if (ctx) { try { ctx.close(); } catch {} }
+    }
   }
 
   // ---- Recognition lifecycle ----
@@ -396,6 +586,10 @@ export default class VermilionVoicePlugin extends Plugin {
             if (this.settings.outputToNote) this.appendToNote(r.text);
           }
         }
+        // H2: Long-run RSS sampling. Every 5 min print memory snapshot so user
+        // can verify no leak during multi-hour recordings. Without this we have
+        // no visibility into memory growth during the run.
+        this.maybeLogLongRunMem();
       }, this.settings.outputInterval);
 
       // Cancel pending worker cleanup timer
@@ -414,6 +608,11 @@ export default class VermilionVoicePlugin extends Plugin {
       this.addLog('[step] starting mic...');
       await this.startMic(view);
       this.addLog('[step] startMic done');
+      // Record start time for long-run RSS monitoring
+      this.recordingStartMs = Date.now();
+      this.lastLongRunMemLogMs = 0;
+      // Start silence watchdog (auto-stop after inactivity)
+      this.startSilenceWatchdog(view);
       this.flushLog('startRecognition-ok');
     } catch (e: any) {
       this.addLog(`ERROR: ${e.message}\n${e.stack}`);
@@ -424,10 +623,25 @@ export default class VermilionVoicePlugin extends Plugin {
     }
   }
 
-  async stopRecognition() {
-    this.addLog('STOP requested');
+  async stopRecognition(reason: 'manual' | 'auto' | 'unload' | 'close' | 'error' = 'manual') {
+    // Guard against re-entrant calls (manual click + watchdog firing in same tick)
+    if (this.isStopping) {
+      this.addLog(`STOP ignored (already stopping, requested: ${reason})`);
+      return;
+    }
+    this.isStopping = true;
+    try {
+    this.addLog(`STOP requested (reason=${reason})`);
     // Stop tick timer
     if (this.tickTimer) { clearInterval(this.tickTimer); this.tickTimer = 0; }
+    // Stop silence watchdog (auto-stop)
+    this.stopSilenceWatchdog();
+    // Reset long-run memory tracking; emit final snapshot
+    const runMin = this.recordingStartMs ? Math.floor((Date.now() - this.recordingStartMs) / 60000) : 0;
+    if (this.recordingStartMs) {
+      this.addLog(`[mem:long-run final ${runMin}min] ${memLabel()}`);
+      this.recordingStartMs = 0;
+    }
     // Flush text processor (sets needsSessionNewline for next session)
     const parts = this.textProc.flush(Date.now());
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE);
@@ -441,6 +655,7 @@ export default class VermilionVoicePlugin extends Plugin {
     if (this.puncTimer) { clearTimeout(this.puncTimer); this.puncTimer = 0; }
     this.puncPending = null;
     this.pendingSegments = [];
+    this.pendingSegmentDrops = 0;
 
     // Stop audio capture
     if (this.audioCaptureMgr) {
@@ -478,19 +693,33 @@ export default class VermilionVoicePlugin extends Plugin {
     this.textProc.reset();
 
     // Don't terminate workers — keep them alive for next start
-    // Release after 5 minutes if not restarted
+    // Release after 1 minute if not restarted (free ~1.5GB WASM heap)
     if (this.workerCleanupTimer) { clearTimeout(this.workerCleanupTimer); }
     this.workerCleanupTimer = window.setTimeout(() => {
-      this.addLog('[cleanup] 5min idle, releasing workers');
+      this.addLog('[cleanup] 1min idle, releasing workers');
       if (this.vadWorker) { this.vadWorker.terminate(); this.vadWorker = null; }
       if (this.asrWorker) { this.asrWorker.terminate(); this.asrWorker = null; }
       this.vadReady = false;
       this.asrReady = false;
       this.workerCleanupTimer = 0;
-    }, 5 * 60 * 1000);
+    }, 60 * 1000);
 
     this.asrBusy = false;
     this.flushLog('stop');
+
+    // Sync View UI (button state + activity clock). Skip for unload (vault closing).
+    if (reason !== 'unload') {
+      const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE);
+      const view = leaves.length > 0 ? leaves[0].view as VermilionVoiceView : null;
+      if (view) {
+        if (reason === 'auto') view.setStopped('auto');
+        else if (reason === 'error') view.setStopped('error');
+        else view.setStopped('manual');
+      }
+    }
+    } finally {
+      this.isStopping = false;
+    }
   }
 
   waitForAsrDrain(): Promise<void> {
@@ -516,13 +745,20 @@ export default class VermilionVoicePlugin extends Plugin {
     this.asrReady = false;
     this.asrBusy = false;
     this.pendingSegments = [];
+    this.pendingSegmentDrops = 0;
+
+    this.addLog(`[mem:0-baseline] ${memLabel()}`);
 
     const fs: any = (window as any).require?.('fs') || require('fs');
     const readBuf = (p: string): ArrayBuffer => {
       const buf: Buffer = fs.readFileSync(p);
-      const ab = new ArrayBuffer(buf.byteLength);
-      new Uint8Array(ab).set(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
-      return ab;
+      // Large files (>4KB) bypass Node Buffer pool: byteOffset=0 and buffer is exact fit.
+      // Return the underlying ArrayBuffer directly — zero-copy, avoids ~500MB peak.
+      if (buf.byteOffset === 0 && buf.buffer.byteLength === buf.byteLength) {
+        return buf.buffer;
+      }
+      // Fallback: small files may share a pooled ArrayBuffer, slice the exact portion.
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
     };
     const readText = (p: string) => fs.readFileSync(p, 'utf-8');
 
@@ -533,8 +769,7 @@ export default class VermilionVoicePlugin extends Plugin {
     const simdWasm = readBuf(wasmPath);
     const jsepWasmPath = this.pluginDir + '/lib/ort-wasm-simd-threaded.jsep.wasm';
     const jsepWasm = fs.existsSync(jsepWasmPath) ? readBuf(jsepWasmPath) : null;
-    this.addLog(`[workers] wasm: simd=${(simdWasm.byteLength/1024/1024).toFixed(1)}MB jsep=${jsepWasm ? (jsepWasm.byteLength/1024/1024).toFixed(1)+'MB' : 'missing'}`);
-    this.addLog(`[workers] wasm loaded: ${(simdWasm.byteLength / 1024 / 1024).toFixed(1)}MB`);
+    this.addLog(`[mem:1-after-wasm-read] ${memLabel()} simd=${(simdWasm.byteLength/1048576).toFixed(1)}MB jsep=${jsepWasm ? (jsepWasm.byteLength/1048576).toFixed(1)+'MB' : 'none'}`);
 
     // Resolve model directory (use settings or default lib/models)
     const baseDir = this.settings.modelBasePath.replace(/\\/g, '/').replace(/\/$/, '')
@@ -558,12 +793,14 @@ export default class VermilionVoicePlugin extends Plugin {
     this.addLog('[workers] loading models...');
     const vadModelBuf = readBuf(`${vadDir}/model_quant.onnx`);
     const vadCmvn = readText(`${vadDir}/am.mvn`);
+    this.addLog(`[mem:2-after-vad-read] ${memLabel()} vadBuf=${(vadModelBuf.byteLength/1048576).toFixed(1)}MB`);
     const asrModelBuf = readBuf(`${asrDir}/model_quant.onnx`);
     const asrCmvn = readText(`${asrDir}/am.mvn`);
+    this.addLog(`[mem:3-after-asr-read] ${memLabel()} asrBuf=${(asrModelBuf.byteLength/1048576).toFixed(1)}MB`);
     const puncModelBuf = readBuf(`${puncDir}/model_quant.onnx`);
+    this.addLog(`[mem:4-after-punc-read] ${memLabel()} puncBuf=${(puncModelBuf.byteLength/1048576).toFixed(1)}MB`);
     const tokensJson = JSON.parse(readText(`${asrDir}/tokens.json`));
     const puncTokensJson = JSON.parse(readText(`${puncDir}/tokens.json`));
-    this.addLog(`[workers] models: vad=${vadModelBuf.byteLength} asr=${asrModelBuf.byteLength} punc=${puncModelBuf.byteLength}`);
     // Verify ASR model header
     const asrHead = new Uint8Array(asrModelBuf.slice(0, 4));
     this.addLog(`[workers] asr header: ${Array.from(asrHead).map(b=>b.toString(16).padStart(2,'0')).join('')}`);
@@ -583,20 +820,20 @@ export default class VermilionVoicePlugin extends Plugin {
       this.handleVadMessage(e.data, view);
     };
 
-    // Init VAD worker (slice copies — each worker gets its own ArrayBuffer)
-    const vadBuf = vadModelBuf.slice(0);
-    debugLog(`VAD postMessage: modelBuf=${vadBuf.byteLength} wasm=${simdWasm.byteLength}`);
+    // Init VAD worker (transfer model buffers (zero-copy, frees main-thread ~500MB))
+    const simdVad = simdWasm.slice(0);
+    debugLog(`VAD postMessage: modelBuf=${vadModelBuf.byteLength} wasm=${simdVad.byteLength}`);
     debugLog(`VAD config: sensitivity=${this.settings.vadSensitivity} vadCfg=`, JSON.stringify(this.vadCfg));
     this.vadWorker.postMessage({
       type: 'init',
       config: {
-        vadModelBuffer: vadBuf,
+        vadModelBuffer: vadModelBuf,
         vadCmvnText: vadCmvn,
-        simdWasm: simdWasm.slice(0),
+        simdWasm: simdVad,
         sensitivity: this.settings.vadSensitivity,
         vadCfg: this.vadCfg!,
       },
-    });
+    }, [vadModelBuf, simdVad]);
 
     // Create Worker B (ASR + PUNC) from Blob URL
     this.addLog('[workers] creating ASR worker...');
@@ -614,28 +851,39 @@ export default class VermilionVoicePlugin extends Plugin {
     };
 
     // Init ASR worker
-    const asrBuf = asrModelBuf.slice(0);
-    const puncBuf = puncModelBuf.slice(0);
-    debugLog(`ASR postMessage: asrBuf=${asrBuf.byteLength} puncBuf=${puncBuf.byteLength} wasm=${simdWasm.byteLength}`);
+    const simdAsr = simdWasm.slice(0);
+    debugLog(`ASR postMessage: asrBuf=${asrModelBuf.byteLength} puncBuf=${puncModelBuf.byteLength} wasm=${simdAsr.byteLength}`);
     this.asrWorker.postMessage({
       type: 'init',
       config: {
-        asrModelBuffer: asrBuf,
-        puncModelBuffer: puncBuf,
+        asrModelBuffer: asrModelBuf,
+        puncModelBuffer: puncModelBuf,
         asrCmvnText: asrCmvn,
         tokensJson: tokensJson,
         puncTokensJson: puncTokensJson,
-        simdWasm: simdWasm.slice(0),
+        simdWasm: simdAsr,
       },
-    });
+    }, [asrModelBuf, puncModelBuf, simdAsr]);  // Transfer ownership — main thread releases these buffers
+    this.addLog(`[mem:5-after-asr-transfer] ${memLabel()} asrBuf now=${asrModelBuf.byteLength}B puncBuf now=${puncModelBuf.byteLength}B`);
 
+    this.addLog(`[mem:6-waiting-workers] ${memLabel()}`);
     // Wait for both workers to be ready
     await new Promise<void>(resolve => {
       const iv = setInterval(() => {
         if (this.vadReady && this.asrReady) { clearInterval(iv); resolve(); }
       }, 100);
     });
+    this.addLog(`[mem:7-workers-ready] ${memLabel()}`);
     this.addLog('[workers] both workers ready');
+
+    // Delayed snapshot — catch GC / WASM heap growth
+    const memStart = memRSS();
+    const self = this;
+    setTimeout(() => {
+      self.addLog(`[mem:8-steady-5s] ${memLabel()} rss_delta=${((memRSS()-memStart)/1048576).toFixed(0)}MB`);
+      self.flushLog('mem-report');
+    }, 5000);
+
     this.flushLog('createWorkers-ok');
   }
 
@@ -659,6 +907,7 @@ export default class VermilionVoicePlugin extends Plugin {
         break;
       case 'segment':
         this.addLog(`VAD segment ${(msg.startMs/1000).toFixed(1)}s-${(msg.endMs/1000).toFixed(1)}s`);
+        this.bumpActivity(view);
         this.dispatchSegment(msg.audio, msg.startMs, msg.endMs, msg.reason);
         break;
       case 'error':
@@ -668,6 +917,7 @@ export default class VermilionVoicePlugin extends Plugin {
         break;
       case 'progress':
         view.setStatus('loading', `${msg.phase.toUpperCase()}: ${msg.pct}%`);
+        if ((msg as any).log) this.addLog(`[vad:mem] ${(msg as any).log}`);
         break;
     }
   }
@@ -690,11 +940,13 @@ export default class VermilionVoicePlugin extends Plugin {
         break;
       case 'result': {
         this.addLog(`ASR result: "${msg.text.slice(0, 40)}..." reason=${msg.reason || 'silence'}`);
+        this.bumpActivity(view);
         this.handleAsrResult(msg.text, msg.startMs, msg.endMs, msg.reason, view, msg.perf);
         break;
       }
       case 'punc_result': {
         this.addLog(`ASR punc_result: "${msg.text.slice(0, 40)}..."`);
+        this.bumpActivity(view);
         if (this.puncTimer) { clearTimeout(this.puncTimer); this.puncTimer = 0; }
         this.puncPending = null;
         const fromCarry = this.puncFromCarry;
@@ -711,20 +963,33 @@ export default class VermilionVoicePlugin extends Plugin {
         break;
       case 'progress':
         view.setStatus('loading', `${msg.phase.toUpperCase()}: ${msg.pct}%`);
+        if ((msg as any).log) this.addLog(`[asr:mem] ${(msg as any).log}`);
         break;
     }
   }
 
+  // M2: pending segments soft cap (was 5 — too tight for slow ASR drains).
+  // Now 20 with explicit warning + counter so user sees dropped data instead
+  // of silently losing it.
+  private static readonly PENDING_SEGMENT_SOFT_CAP = 20;
+  private pendingSegmentDrops = 0;
+
   dispatchSegment(audioBuf: ArrayBuffer, startMs: number, endMs: number, reason: 'silence' | 'forced' = 'silence') {
     if (this.asrBusy) {
       this.addLog(`DISPATCH queue (busy, pending=${this.pendingSegments.length + 1})`);
-      if (this.pendingSegments.length < 5) {
+      if (this.pendingSegments.length < VermilionVoicePlugin.PENDING_SEGMENT_SOFT_CAP) {
         this.pendingSegments.push({
           audio: new Float32Array(audioBuf),
           startMs,
           endMs,
           reason,
         });
+      } else {
+        // Soft cap hit — ASR too slow. Warn rather than silently drop.
+        this.pendingSegmentDrops++;
+        if (this.pendingSegmentDrops === 1 || this.pendingSegmentDrops % 10 === 0) {
+          this.addLog(`[WARN] pendingSegments cap=${VermilionVoicePlugin.PENDING_SEGMENT_SOFT_CAP} reached, dropping audio (drops=${this.pendingSegmentDrops}, pending=${this.pendingSegments.length})`);
+        }
       }
       return;
     }
@@ -1000,12 +1265,25 @@ export default class VermilionVoicePlugin extends Plugin {
   // ---- Settings ----
 
   async loadSettings() {
-    const saved = await this.loadData() || {};
+    const saved = (await this.loadData()) || {};
     this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
+    // Defensive migration: explicit nullish-guards for v0.3.0 fields.
+    // Object.assign() preserves defaults when source key is missing, but if the
+    // saved JSON ever carries an explicit null/undefined for a newer key we want
+    // the default to win rather than disable the feature silently.
+    const m: any = this.settings;
+    if (m.correctionLogEnabled == null) m.correctionLogEnabled = DEFAULT_SETTINGS.correctionLogEnabled;
+    if (!m.correctionLogPath) m.correctionLogPath = DEFAULT_SETTINGS.correctionLogPath;
+    if (!m.correctionLogMaxBytes || m.correctionLogMaxBytes <= 0) m.correctionLogMaxBytes = DEFAULT_SETTINGS.correctionLogMaxBytes;
+    if (m.autoStopEnabled == null) m.autoStopEnabled = DEFAULT_SETTINGS.autoStopEnabled;
+    if (!m.autoStopSilenceMs || m.autoStopSilenceMs < 0) m.autoStopSilenceMs = DEFAULT_SETTINGS.autoStopSilenceMs;
+    if (m.autoStopBeepEnabled == null) m.autoStopBeepEnabled = DEFAULT_SETTINGS.autoStopBeepEnabled;
     // Migrate legacy autoSaveToNote → outputToNote
     if ((saved as any).autoSaveToNote && !saved.outputToNote) {
       this.settings.outputToNote = true;
     }
+    // Trace loaded values to aid future debugging
+    this.addLog(`[settings] autoStop=${m.autoStopEnabled} silenceMs=${m.autoStopSilenceMs} beep=${m.autoStopBeepEnabled} corrLog=${m.correctionLogEnabled} corrPath=${m.correctionLogPath}`);
   }
 
   async saveSettings() {
@@ -1057,6 +1335,12 @@ export default class VermilionVoicePlugin extends Plugin {
       newline_punctuation: tp.newline_punctuation,
       carry_punctuation: tp.carry_punctuation,
     });
+
+    // Sync finance corrector config (no-op if corrector not loaded)
+    // Note: finance corrector is held inside TextProcessor; reach in via setFinanceCorrector's
+    // returned reference or re-create. Simpler: re-apply via the existing instance.
+    // (Implementation: the corrector reads its own config each correct() call,
+    //  so we only need to push settings here.)
   }
 
   /** Write current appConfig to settings.json. */
@@ -1295,6 +1579,83 @@ class VermilionVoiceSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
           this.plugin.syncUiToAppConfig();
           this.plugin.saveAppConfig();
+        });
+      });
+
+    // Auto-stop on silence (Feature 2)
+    new Setting(containerEl)
+      .setName(t('settings.autoStop'))
+      .setDesc(t('settings.autoStop.desc'))
+      .addToggle(toggle => {
+        toggle.setValue(s.autoStopEnabled);
+        toggle.onChange(async (v) => {
+          this.plugin.settings.autoStopEnabled = v;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.autoStop.timeout'))
+      .setDesc(t('settings.autoStop.timeout.desc'))
+      .addDropdown(d => {
+        d.addOption('0', t('settings.autoStop.timeout.disabled'));
+        d.addOption('30000', t('settings.autoStop.timeout.30s'));
+        d.addOption('60000', t('settings.autoStop.timeout.1min'));
+        d.addOption('120000', t('settings.autoStop.timeout.2min'));
+        d.addOption('300000', t('settings.autoStop.timeout.5min'));
+        d.setValue(String(s.autoStopSilenceMs));
+        d.onChange(async (v) => {
+          this.plugin.settings.autoStopSilenceMs = Number(v);
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.autoStop.beep'))
+      .setDesc(t('settings.autoStop.beep.desc'))
+      .addToggle(toggle => {
+        toggle.setValue(s.autoStopBeepEnabled);
+        toggle.onChange(async (v) => {
+          this.plugin.settings.autoStopBeepEnabled = v;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    // Correction audit log (Feature 1)
+    new Setting(containerEl)
+      .setName(t('settings.correctionLog'))
+      .setDesc(t('settings.correctionLog.desc'))
+      .addToggle(toggle => {
+        toggle.setValue(s.correctionLogEnabled);
+        toggle.onChange(async (v) => {
+          this.plugin.settings.correctionLogEnabled = v;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.correctionLog.path'))
+      .setDesc(t('settings.correctionLog.path.desc'))
+      .addText(text => {
+        text.setPlaceholder('04.录音文件/corrections.jsonl');
+        text.setValue(s.correctionLogPath);
+        text.onChange(async (v) => {
+          this.plugin.settings.correctionLogPath = v;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.correctionLog.maxBytes'))
+      .addText(text => {
+        text.setPlaceholder(String(5 * 1024 * 1024));
+        text.setValue(String(s.correctionLogMaxBytes));
+        text.onChange(async (v) => {
+          const n = parseInt(v, 10);
+          if (!isNaN(n) && n > 0) {
+            this.plugin.settings.correctionLogMaxBytes = n;
+            await this.plugin.saveSettings();
+          }
         });
       });
 

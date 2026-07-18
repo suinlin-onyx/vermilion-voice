@@ -12,10 +12,21 @@
 // - Short noise filtering
 // - tick_force() timer support
 
+import { FinanceCorrector, CorrectionRecord } from './finance-corrector';
+
 interface TickResult {
   text: string;
   status: 'newline' | 'continuous';
 }
+
+export interface CorrectionLogEntry {
+  ts: number;
+  original: string;
+  corrected: string;
+  changes: CorrectionRecord[];
+}
+
+export type CorrectionLogger = (entry: CorrectionLogEntry) => void;
 
 
 // Characters that are legitimate to repeat ≥3 times (e.g. laughter, onomatopoeia)
@@ -36,6 +47,7 @@ export class TextProcessor {
   private recentOutputs: Array<{ text: string; time: number }> = [];
   private header = '';
   private carryBuffer = '';
+  private financeCorrector: FinanceCorrector | null = null;
 
   // Config (overridable via constructor)
   private maxLineChars = 90;
@@ -46,6 +58,17 @@ export class TextProcessor {
 
   constructor(cfg?: { silence_threshold?: number; max_line_chars?: number; dedup_window?: number; newline_punctuation?: string; carry_punctuation?: string }) {
     if (cfg) this.applyConfig(cfg);
+  }
+
+  /** Inject finance corrector (called from main.ts after loading finance-terms.json). */
+  setFinanceCorrector(corrector: FinanceCorrector | null) {
+    this.financeCorrector = corrector;
+  }
+
+  private correctionLogger: CorrectionLogger | null = null;
+  /** Hook for persisting correction audit entries. Called once per preprocess() with changes.length > 0. */
+  setCorrectionLogger(logger: CorrectionLogger | null) {
+    this.correctionLogger = logger;
   }
 
   /** Update config without recreating — preserves all runtime state. */
@@ -253,6 +276,20 @@ export class TextProcessor {
     text = this.fixNumberFormat(text);
     // Collapse repeated characters: "皮皮皮" → "皮皮"
     text = this.collapseRepeats(text);
+    // Finance domain correction (homophone + abbreviation + number)
+    if (this.financeCorrector) {
+      const pre = text;
+      const result = this.financeCorrector.correctDetailed(text);
+      if (this.correctionLogger && result.changes.length > 0) {
+        this.correctionLogger({
+          ts: Date.now(),
+          original: pre,
+          corrected: result.text,
+          changes: result.changes,
+        });
+      }
+      text = result.text;
+    }
     return text.trim();
   }
 

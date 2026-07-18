@@ -1,10 +1,10 @@
 {
   "id": "vermilion-voice",
   "name": "Vermilion Voice",
-  "version": "0.1.1",
+  "version": "0.4.0",
   "minAppVersion": "1.5.6",
   "description": "Local speech recognition / 本地语音识别 — real-time voice transcription using ONNX + WebGPU, no cloud required",
-  "author": "suinlin-onyx",
-  "authorUrl": "https://github.com/suinlin-onyx",
+  "author": "sujinlin",
+  "authorUrl": "https://github.com/sujinlin00",
   "isDesktopOnly": true
 }

@@ -37,6 +37,20 @@ export interface VermilionVoiceSettings {
   maxLineChars: number;     // 单行字数上限
   maxSpeechDuration: number; // 最长语音分段(秒)
 
+  // Finance corrector
+  financeCorrectorEnabled: boolean;  // 是否启用金融领域纠错
+  financeMinWeight: number;           // 同音字替换最低置信度 (0-1)
+
+  // Correction audit log (Feature 1)
+  correctionLogEnabled: boolean;       // 是否记录纠错日志
+  correctionLogPath: string;          // 相对 vault 根目录的日志路径
+  correctionLogMaxBytes: number;      // 单文件最大字节数，超过滚动归档
+
+  // Auto-stop on silence (Feature 2)
+  autoStopEnabled: boolean;           // 是否启用自动停止
+  autoStopSilenceMs: number;          // 静默时长阈值 (ms)，0 = 关闭
+  autoStopBeepEnabled: boolean;       // 自动停止时是否播放提示音
+
   // Advanced
 
 }

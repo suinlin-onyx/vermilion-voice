@@ -54,6 +54,22 @@ const translations: Record<Lang, Record<string, string>> = {
     'settings.maxSpeechDuration.default': '默认',
     'settings.maxSpeechDuration.long': '长段',
     'settings.maxSpeechDuration.extra': '超长段',
+    'settings.autoStop': '无识别自动停止',
+    'settings.autoStop.desc': '开启后，超过设定时长未识别到新文本时自动调用停止功能，并发出提示音',
+    'settings.autoStop.timeout': '静默超时',
+    'settings.autoStop.timeout.desc': '持续无新文本多久后自动停止（毫秒）',
+    'settings.autoStop.timeout.30s': '30 秒',
+    'settings.autoStop.timeout.1min': '1 分钟',
+    'settings.autoStop.timeout.2min': '2 分钟',
+    'settings.autoStop.timeout.5min': '5 分钟',
+    'settings.autoStop.timeout.disabled': '禁用',
+    'settings.autoStop.beep': '自动停止时播放提示音',
+    'settings.autoStop.beep.desc': '自动停止瞬间合成 880Hz 短音作为反馈',
+    'settings.correctionLog': '纠错日志',
+    'settings.correctionLog.desc': '将每次纠错的原文/结果/替换明细写入 vault 下的 JSONL 文件，便于后续分析',
+    'settings.correctionLog.path': '日志文件路径',
+    'settings.correctionLog.path.desc': '相对 vault 根目录的 JSONL 文件路径；超过设定字节数自动滚动为带日期戳的归档',
+    'settings.correctionLog.maxBytes': '滚动阈值（字节）',
 
     // Settings — Audio
     'settings.audioMode': '音频采集模式',
@@ -80,6 +96,8 @@ const translations: Record<Lang, Record<string, string>> = {
     'view.placeholder': '加载模型后点击"开始识别"开始实时语音识别',
     'view.buffer': '缓冲',
     'view.segments': '段数',
+    'view.activity.lastSpeech': '距上次语音',
+    'view.activity.autoStopped': '已自动停止',
 
     // Status messages
     'status.ready': '模型就绪 — 开始识别',
@@ -151,6 +169,22 @@ const translations: Record<Lang, Record<string, string>> = {
     'settings.maxSpeechDuration.default': 'Default',
     'settings.maxSpeechDuration.long': 'Long',
     'settings.maxSpeechDuration.extra': 'Extra long',
+    'settings.autoStop': 'Auto-stop on Silence',
+    'settings.autoStop.desc': 'When enabled, auto-stop after the configured silence duration with an audible beep',
+    'settings.autoStop.timeout': 'Silence Timeout',
+    'settings.autoStop.timeout.desc': 'How long without new text before auto-stopping (milliseconds)',
+    'settings.autoStop.timeout.30s': '30 seconds',
+    'settings.autoStop.timeout.1min': '1 minute',
+    'settings.autoStop.timeout.2min': '2 minutes',
+    'settings.autoStop.timeout.5min': '5 minutes',
+    'settings.autoStop.timeout.disabled': 'Disabled',
+    'settings.autoStop.beep': 'Play Beep on Auto-stop',
+    'settings.autoStop.beep.desc': 'Synthesize a brief 880Hz tone at the moment of auto-stop as feedback',
+    'settings.correctionLog': 'Correction Audit Log',
+    'settings.correctionLog.desc': 'Write each correction (original / result / substitutions) as JSONL under vault for offline analysis',
+    'settings.correctionLog.path': 'Log File Path',
+    'settings.correctionLog.path.desc': 'Vault-relative JSONL path; auto-rotates to a date-stamped archive when over the size threshold',
+    'settings.correctionLog.maxBytes': 'Rotation Threshold (bytes)',
 
     // Settings — Audio
     'settings.audioMode': 'Audio Capture Mode',
@@ -177,6 +211,8 @@ const translations: Record<Lang, Record<string, string>> = {
     'view.placeholder': 'Load models then click "Start" to begin real-time speech recognition',
     'view.buffer': 'Buffer',
     'view.segments': 'Segments',
+    'view.activity.lastSpeech': 'Last speech',
+    'view.activity.autoStopped': 'Auto-stopped',
 
     // Status messages
     'status.ready': 'Models ready — start recognition',

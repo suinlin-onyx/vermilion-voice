@@ -640,6 +640,7 @@ export default class VermilionVoicePlugin extends Plugin {
     if (this.puncTimer) { clearTimeout(this.puncTimer); this.puncTimer = 0; }
     this.puncPending = null;
     this.pendingSegments = [];
+    this.pendingSegmentDrops = 0;
 
     // Stop audio capture
     if (this.audioCaptureMgr) {
@@ -729,6 +730,7 @@ export default class VermilionVoicePlugin extends Plugin {
     this.asrReady = false;
     this.asrBusy = false;
     this.pendingSegments = [];
+    this.pendingSegmentDrops = 0;
 
     this.addLog(`[mem:0-baseline] ${memLabel()}`);
 
@@ -951,16 +953,28 @@ export default class VermilionVoicePlugin extends Plugin {
     }
   }
 
+  // M2: pending segments soft cap (was 5 — too tight for slow ASR drains).
+  // Now 20 with explicit warning + counter so user sees dropped data instead
+  // of silently losing it.
+  private static readonly PENDING_SEGMENT_SOFT_CAP = 20;
+  private pendingSegmentDrops = 0;
+
   dispatchSegment(audioBuf: ArrayBuffer, startMs: number, endMs: number, reason: 'silence' | 'forced' = 'silence') {
     if (this.asrBusy) {
       this.addLog(`DISPATCH queue (busy, pending=${this.pendingSegments.length + 1})`);
-      if (this.pendingSegments.length < 5) {
+      if (this.pendingSegments.length < VermilionVoicePlugin.PENDING_SEGMENT_SOFT_CAP) {
         this.pendingSegments.push({
           audio: new Float32Array(audioBuf),
           startMs,
           endMs,
           reason,
         });
+      } else {
+        // Soft cap hit — ASR too slow. Warn rather than silently drop.
+        this.pendingSegmentDrops++;
+        if (this.pendingSegmentDrops === 1 || this.pendingSegmentDrops % 10 === 0) {
+          this.addLog(`[WARN] pendingSegments cap=${VermilionVoicePlugin.PENDING_SEGMENT_SOFT_CAP} reached, dropping audio (drops=${this.pendingSegmentDrops}, pending=${this.pendingSegments.length})`);
+        }
       }
       return;
     }

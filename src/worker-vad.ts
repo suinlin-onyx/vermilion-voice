@@ -21,6 +21,17 @@ let vadCallCount = 0;
 let trimCount = 0;
 let maxBufferSamples = 0;
 
+// Reusable buffers (M1 fix: avoid per-VAD-call allocations)
+let scoresBuf: Float32Array = new Float32Array(0);
+let vadCacheReallocCount = 0;
+/** Grow buffer in-place when output shape changes (rare, only if model changes). */
+function resizeBuffer(reference: { buf: Float32Array }, len: number): void {
+  if (reference.buf.length !== len) {
+    reference.buf = new Float32Array(len);
+    vadCacheReallocCount++;
+  }
+}
+
 let running = false;
 let fullAudio = new Float32Array(0);
 let vadState = 'SILENCE';
@@ -115,6 +126,9 @@ async function init(config: import('./types').VadInitConfig) {
 
   for (let i = 0; i < 4; i++) vadCaches[i] = new Float32Array(128 * 19);
 
+  // Pre-size scores buffer (M1: avoids first-call grow path)
+  scoresBuf = new Float32Array(248 * 128);
+
   post({ type: 'ready' });
 }
 
@@ -175,9 +189,21 @@ async function processChunk(chunk: Float32Array) {
   totalVadMs += performance.now() - tStart;
   vadCallCount++;
 
-  const scoresData = new Float32Array(vadOutputs[vadSession.outputNames[0]].data);
+  // M1: Reuse buffer in-place to avoid per-call allocations.
+  // Before: vadCaches[i] = new Float32Array(...) → 4 × 128×19×4B = 38KB/new every VAD call.
+  // With 100 VAD calls/sec (10ms frames), that's ~3.8 MB/sec garbage; over 1h ≈ 13GB
+  // of allocations triggering frequent GC. In-place .set() keeps steady-state allocations.
+  // Safe because run() awaits — input buffer is no longer needed once outputs land.
+  const scoresWrap = { buf: scoresBuf };
+  resizeBuffer(scoresWrap, (vadOutputs[vadSession.outputNames[0]] as any).data.length);
+  scoresBuf = scoresWrap.buf;
+  scoresBuf.set((vadOutputs[vadSession.outputNames[0]] as any).data as Float32Array);
+  const scoresData = scoresBuf;
   for (let i = 0; i < 4; i++) {
-    vadCaches[i] = new Float32Array(vadOutputs[vadSession.outputNames[i + 1]].data);
+    const wrap = { buf: vadCaches[i] };
+    resizeBuffer(wrap, (vadOutputs[vadSession.outputNames[i + 1]] as any).data.length);
+    vadCaches[i] = wrap.buf;
+    vadCaches[i].set((vadOutputs[vadSession.outputNames[i + 1]] as any).data as Float32Array);
   }
 
   // VAD state machine

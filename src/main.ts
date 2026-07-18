@@ -25,6 +25,14 @@ function memRSS(): number {
   try { return (process as any).memoryUsage().rss; } catch { return 0; }
 }
 
+/** Format epoch ms as ISO-like local time with milliseconds: 2026-07-18 10:33:05.525 */
+function formatLogTimestamp(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number, w = 2) => String(n).padStart(w, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+         `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+}
+
 // CDN URL for ONNX Runtime WASM (wasm-only bundle, ~11MB)
 const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort-wasm-simd-threaded.wasm';
 
@@ -307,7 +315,7 @@ export default class VermilionVoicePlugin extends Plugin {
 
   private addLog(msg: string) {
     const ts = Date.now();
-    const entry = `[${ts}] ${msg}`;
+    const entry = `[${formatLogTimestamp(ts)}] ${msg}`;
     this.logBuf.push(entry);
     debugLog(msg);
     // P0+1 fix: bump cap 500→5000 to keep more events between flushes.

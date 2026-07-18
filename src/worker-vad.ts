@@ -144,6 +144,12 @@ async function processChunk(chunk: Float32Array) {
   // Track peak buffer size for diagnostics
   if (fullAudio.length > maxBufferSamples) maxBufferSamples = fullAudio.length;
 
+  // CONSTANTS used by both trim block (below) and state machine (further below).
+  // Declared BEFORE trim block to avoid TDZ error — prior 1ca9a4e commit
+  // placed these at line 164 which was AFTER the trim block, leaving TDZ in place.
+  const preRollSamples = preRollMs * 16;
+  const postRollSamples = postRollMs * 16;
+
   // H1: Trim fullAudio when in SILENCE to prevent unbounded growth.
   // Without this trim, 1h recording → 230MB accumulated in worker heap,
   // 3h → 690MB. With trim, steady-state stays at ~few KB during silence.
@@ -158,11 +164,6 @@ async function processChunk(chunk: Float32Array) {
   }
 
   // VAD fbank
-  // preRollSamples/postRollSamples declared HERE (before trim block uses them
-  // and before state machine) — was previously at line 189, causing TDZ error
-  // when trim block ran during SILENCE.
-  const preRollSamples = preRollMs * 16;
-  const postRollSamples = postRollMs * 16;
   const { feat, featLen, dim } = vadFbank.accept_waveform(chunk, false);
   if (featLen === 0) return;
   clipFeat(feat, featLen, dim);

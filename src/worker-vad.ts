@@ -158,6 +158,11 @@ async function processChunk(chunk: Float32Array) {
   }
 
   // VAD fbank
+  // preRollSamples/postRollSamples declared HERE (before trim block uses them
+  // and before state machine) — was previously at line 189, causing TDZ error
+  // when trim block ran during SILENCE.
+  const preRollSamples = preRollMs * 16;
+  const postRollSamples = postRollMs * 16;
   const { feat, featLen, dim } = vadFbank.accept_waveform(chunk, false);
   if (featLen === 0) return;
   clipFeat(feat, featLen, dim);
@@ -186,8 +191,6 @@ async function processChunk(chunk: Float32Array) {
   // VAD state machine
   const T = scoresData.length / 248;
   let segmentSpeechFrames = speechSamples.length / 160;
-  const preRollSamples = preRollMs * 16;
-  const postRollSamples = postRollMs * 16;
 
   for (let t = 0; t < T; t++) {
     const silScore = scoresData[t * 248];

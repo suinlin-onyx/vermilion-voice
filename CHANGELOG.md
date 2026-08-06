@@ -7,6 +7,48 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 ---
 
+## [0.4.1] - 2026-08-06
+
+### Fixed
+
+- **Desktop audio capture stuck after playback-device switch** — when the user
+  switched the OS playback device (e.g. speakers → Bluetooth headphones), the
+  Electron `desktopCapturer` loopback track silently stopped producing data,
+  causing recognition to go deaf until the user manually re-selected the audio
+  source in the dropdown. Two fixes:
+  1. **Auto-reconnect on `devicechange`** — registers
+     `navigator.mediaDevices.addEventListener('devicechange', …)` with a 2 s
+     debounce in `startMic()`; the handler calls a new `AudioCaptureManager.
+     reconnectOutput()` that tears down the old output stream/source and
+     re-invokes `connectOutput()` to rebind to the current OS audio endpoint.
+     Mic + worklet pipeline are preserved (only output is rebound). Listener
+     and timer are removed on both `stopRecognition()` and `restartAudioCapture()`.
+  2. **Manual "重连音频" / "Reconnect Audio" button** — appended to the existing
+     controls row in `view.ts` (same row as start/stop/clear); enabled iff
+     `isRunning === true`. Wired in `main.ts` to `audioCaptureMgr.reconnectOutput()`.
+
+### Changed
+
+- `audio-capture.ts` — new public method `reconnectOutput(): Promise<void>`.
+  Suppresses the inner `onError` callback during the inner `connectOutput()`
+  call to avoid double-Notice on failure (inner error message is captured and
+  re-thrown so the outer handler surfaces exactly one Notice).
+- `main.ts` — two new private fields `deviceChangeHandler`, `deviceChangeTimer`.
+  New wiring `view.onReconnectAudio` for the manual button.
+- `view.ts` — new field `btnReconnectAudio: HTMLButtonElement` and callback
+  `onReconnectAudio: (() => Promise<void>) | null`. Disabled by default; mirrors
+  `isRunning` state via `setStopped()` and the start-handler success path.
+- `i18n.ts` — added `view.btn.reconnectAudio` to both zh (`重连音频`) and en
+  (`Reconnect Audio`) tables.
+
+### Verified
+
+- TypeScript check: no new errors (83 pre-existing, none related to this change).
+- Pre-deploy sub-agent review passed (TDZ, closure capture, listener cleanup on
+  all stop paths verified).
+
+---
+
 ## [Unreleased] — feature/finance-corrector
 
 This branch contains ~16 commits accumulated since v0.2.0. Status:

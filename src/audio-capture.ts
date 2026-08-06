@@ -134,6 +134,57 @@ export class AudioCaptureManager {
     return this.outputStream !== null;
   }
 
+  /**
+   * Reconnect system audio (output) capture after an OS playback-device switch.
+   * The Electron `chromeMediaSource: 'desktop'` MediaStreamTrack is bound to a
+   * specific OS audio endpoint at capture time; when the user switches the
+   * playback device (e.g. speakers → Bluetooth), the existing track silently
+   * stops producing data. This method tears down the output source/stream and
+   * re-invokes connectOutput() to rebind to the new endpoint without touching
+   * the mic or worklet pipeline.
+   *
+   * No-op if output capture is disabled or if no AudioContext is active.
+   */
+  async reconnectOutput(): Promise<void> {
+    if (!this.config.output_enabled) return;
+    if (!this.audioCtx) return;
+
+    // Disconnect and release previous output capture
+    if (this.outputSource) {
+      this.outputSource.disconnect();
+      this.outputSource = null;
+    }
+    if (this.outputStream) {
+      this.outputStream.getTracks().forEach(t => t.stop());
+      this.outputStream = null;
+    }
+
+    // connectOutput() catches its own errors and surfaces them via callbacks.onError,
+    // which the host (main.ts) turns into a Notice. To avoid a double-Notice on
+    // auto-reconnect failure (inner "桌面音频采集失败..." + outer "设备切换后重连失败..."),
+    // suppress the inner callback during this call and re-throw a single consolidated
+    // error for the outer handler to surface.
+    const originalOnError = this.callbacks.onError;
+    let capturedError: string | null = null;
+    this.callbacks.onError = (msg) => { capturedError = msg; };
+    try {
+      await this.connectOutput();
+    } finally {
+      this.callbacks.onError = originalOnError;
+    }
+
+    if (!this.outputStream) {
+      throw new Error(capturedError || '桌面音频重连失败（设备切换后未获得音频轨道）');
+    }
+
+    // Report current status (mirrors start() logic for output / mixed)
+    if (this.config.mic_enabled && this.config.output_enabled) {
+      this.callbacks.onStatus('mixed');
+    } else if (this.config.output_enabled) {
+      this.callbacks.onStatus('output');
+    }
+  }
+
   /** Get current mic stream (for external use like FLAC recording). */
   getMicStream(): MediaStream | null {
     return this.micStream;

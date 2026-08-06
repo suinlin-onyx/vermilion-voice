@@ -14,6 +14,7 @@ export class VermilionVoiceView extends ItemView {
   private btnStart: HTMLButtonElement;
   private btnStop: HTMLButtonElement;
   private btnClear: HTMLButtonElement;
+  private btnReconnectAudio: HTMLButtonElement;
   private activityEl: HTMLElement;
   private segCount = 0;
 
@@ -26,6 +27,7 @@ export class VermilionVoiceView extends ItemView {
   // Callbacks set by main plugin
   onStart: (() => Promise<void>) | null = null;
   onStop: (() => void) | null = null;
+  onReconnectAudio: (() => Promise<void>) | null = null;
 
   constructor(leaf: WorkspaceLeaf) {
     super(leaf);
@@ -74,6 +76,12 @@ export class VermilionVoiceView extends ItemView {
       cls: 'vermilion-voice-btn vermilion-voice-btn-clear',
     });
 
+    this.btnReconnectAudio = controls.createEl('button', {
+      text: t('view.btn.reconnectAudio'),
+      cls: 'vermilion-voice-btn vermilion-voice-btn-reconnect',
+    });
+    this.btnReconnectAudio.disabled = true;
+
     // Auto-stop countdown indicator (rightmost)
     this.activityEl = controls.createEl('span', {
       text: '',
@@ -85,16 +93,19 @@ export class VermilionVoiceView extends ItemView {
       if (this.onStart) {
         this.btnStart.disabled = true;
         this.btnClear.disabled = true;
+        this.btnReconnectAudio.disabled = true;
         this.setStatus('loading', t('status.requestMic'));
         try {
           await this.onStart();
           this.isRunning = true;
           this.btnStop.disabled = false;
+          this.btnReconnectAudio.disabled = false;
           this.setStatus('recording', t('status.recording'));
         } catch (e: any) {
           this.setStatus('error', e.message);
           this.btnStart.disabled = false;
           this.btnClear.disabled = false;
+          this.btnReconnectAudio.disabled = true;
         }
       }
     });
@@ -106,6 +117,17 @@ export class VermilionVoiceView extends ItemView {
 
     this.btnClear.addEventListener('click', () => {
       this.clear();
+    });
+
+    this.btnReconnectAudio.addEventListener('click', async () => {
+      if (this.onReconnectAudio) {
+        this.btnReconnectAudio.disabled = true;
+        try {
+          await this.onReconnectAudio();
+        } finally {
+          this.btnReconnectAudio.disabled = !this.isRunning;
+        }
+      }
     });
 
     // Stats bar
@@ -135,6 +157,7 @@ export class VermilionVoiceView extends ItemView {
     this.btnStart.disabled = false;
     this.btnStop.disabled = true;
     this.btnClear.disabled = false;
+    this.btnReconnectAudio.disabled = true;
     this.stopActivityClock();
     if (reason === 'auto') {
       this.setActivityText(t('view.activity.autoStopped'));

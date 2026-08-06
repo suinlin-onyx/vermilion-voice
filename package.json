@@ -1,6 +1,6 @@
 {
   "name": "vermilion-voice",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Local speech recognition in Obsidian — ONNX WASM CPU inference. First-time model download (~500MB) requires internet; offline after setup.",
   "main": "plugin/main.js",
   "scripts": {

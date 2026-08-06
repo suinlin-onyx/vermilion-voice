@@ -313,6 +313,10 @@ export default class VermilionVoicePlugin extends Plugin {
   private lastActivityTime: number = 0;
   private isStopping: boolean = false;
 
+  // devicechange listener (hot-rebind desktop audio when OS playback device switches)
+  private deviceChangeHandler: (() => void) | null = null;
+  private deviceChangeTimer: number | null = null;
+
   private addLog(msg: string) {
     const ts = Date.now();
     const entry = `[${formatLogTimestamp(ts)}] ${msg}`;
@@ -381,6 +385,19 @@ export default class VermilionVoicePlugin extends Plugin {
       const view = new VermilionVoiceView(leaf);
       view.onStart = () => this.startRecognition(view);
       view.onStop = () => this.stopRecognition();
+      view.onReconnectAudio = async () => {
+        if (this.audioCaptureMgr) {
+          this.addLog('[audio] manual reconnect requested');
+          try {
+            await this.audioCaptureMgr.reconnectOutput();
+            this.addLog('[audio] output reconnected (manual)');
+            new Notice('已重新连接桌面音频', 2500);
+          } catch (e: any) {
+            this.addLog(`[audio] manual reconnect failed: ${e.message}`);
+            new Notice(`重连失败：${e.message}`, 5000);
+          }
+        }
+      };
       return view;
     });
 
@@ -658,6 +675,14 @@ export default class VermilionVoicePlugin extends Plugin {
     this.pendingSegmentDrops = 0;
 
     // Stop audio capture
+    if (this.deviceChangeHandler) {
+      navigator.mediaDevices.removeEventListener('devicechange', this.deviceChangeHandler);
+      this.deviceChangeHandler = null;
+    }
+    if (this.deviceChangeTimer) {
+      clearTimeout(this.deviceChangeTimer);
+      this.deviceChangeTimer = null;
+    }
     if (this.audioCaptureMgr) {
       this.audioCaptureMgr.stop();
       this.audioCaptureMgr = null;
@@ -1203,6 +1228,29 @@ export default class VermilionVoicePlugin extends Plugin {
     this.addLog('[audio] starting capture...');
     this.audioCtx = await this.audioCaptureMgr.start(this.settings.audioDevice || undefined);
     this.addLog(`[audio] started (sampleRate=${this.audioCtx.sampleRate})`);
+
+    // Listen for OS playback-device switches so we can rebind the desktop-audio
+    // MediaStreamTrack (chromeMediaSource: 'desktop' is bound to a specific
+    // endpoint at capture time and silently breaks when the user switches).
+    const handler = () => {
+      if (this.deviceChangeTimer) clearTimeout(this.deviceChangeTimer);
+      this.deviceChangeTimer = window.setTimeout(async () => {
+        this.deviceChangeTimer = null;
+        if (this.audioCaptureMgr) {
+          this.addLog('[audio] devicechange detected → reconnecting output');
+          try {
+            await this.audioCaptureMgr.reconnectOutput();
+            this.addLog('[audio] output reconnected');
+            new Notice('已自动重新连接桌面音频（播放设备已切换）', 3000);
+          } catch (e: any) {
+            this.addLog(`[audio] reconnect failed: ${e.message}`);
+            new Notice(`设备切换后重连失败：${e.message}`, 5000);
+          }
+        }
+      }, 2000);
+    };
+    navigator.mediaDevices.addEventListener('devicechange', handler);
+    this.deviceChangeHandler = handler;
   }
 
   /** Restart audio capture with current config (e.g. after settings change). */
@@ -1233,6 +1281,14 @@ export default class VermilionVoicePlugin extends Plugin {
     }
 
     // Stop current capture
+    if (this.deviceChangeHandler) {
+      navigator.mediaDevices.removeEventListener('devicechange', this.deviceChangeHandler);
+      this.deviceChangeHandler = null;
+    }
+    if (this.deviceChangeTimer) {
+      clearTimeout(this.deviceChangeTimer);
+      this.deviceChangeTimer = null;
+    }
     this.audioCaptureMgr.stop();
     this.audioCaptureMgr = null;
     this.audioCtx = null;
